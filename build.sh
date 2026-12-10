@@ -17,4 +17,4 @@ build/clock-test
 echo "clock-test: 120 Hz cadence, lead, duplicate target and clock-domain checks passed"
 cc -O2 -Wall -Wextra $(pkg-config --cflags wayland-client glib-2.0) -I"$include" -Ibuild input-test.c build/tablet.o $(pkg-config --libs wayland-client glib-2.0) -o build/input-test
 build/input-test
-echo "input-test: stylus hover, press, move, release, exit, surface routing, 275% and view ID passed"
+echo "input-test: stylus hover, press, move, release, exit, surface routing, 275%, view ID, multi-button mouse, scrolling and multitouch passed"
