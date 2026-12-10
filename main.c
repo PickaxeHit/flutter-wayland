@@ -1,14 +1,17 @@
 #include "wayland_flutter_host.h"
 #include <glib.h>
+#include <locale.h>
 #include <stdio.h>
 #include <string.h>
 
 int main(int argc,char **argv) {
+    setlocale(LC_ALL, "");
     WfHostConfig c; wf_host_config_init(&c);
-    gchar *assets=NULL,*icu=NULL,*aot=NULL,*title=NULL,*app_id=NULL,*layer=NULL,*anchors=NULL;
+    gchar *assets=NULL,*icu=NULL,*aot=NULL,*title=NULL,*app_id=NULL,*layer=NULL,*anchors=NULL,*decoration=NULL;
     gint width=960,height=540,zone=0,refresh=0,lead=6500,duration=0;
+    gint msaa=4, swap_interval=1, resize_hz=60;
     gdouble scale=0;
-    gboolean fullscreen=FALSE,no_impeller=FALSE,keyboard=FALSE;
+    gboolean fullscreen=FALSE,no_impeller=FALSE,keyboard=FALSE,trace_frames=FALSE;
     GOptionEntry opts[]={
         {"assets",0,0,G_OPTION_ARG_FILENAME,&assets,"Flutter assets directory","DIR"},
         {"icu",0,0,G_OPTION_ARG_FILENAME,&icu,"ICU data","FILE"},
@@ -17,6 +20,7 @@ int main(int argc,char **argv) {
         {"app-id",0,0,G_OPTION_ARG_STRING,&app_id,"App ID / layer namespace","ID"},
         {"width",0,0,G_OPTION_ARG_INT,&width,"Logical width","N"},
         {"height",0,0,G_OPTION_ARG_INT,&height,"Logical height","N"},
+        {"decoration",0,0,G_OPTION_ARG_STRING,&decoration,"XDG decoration preference","auto|server|none"},
         {"fullscreen",0,0,G_OPTION_ARG_NONE,&fullscreen,"Fullscreen xdg-toplevel",NULL},
         {"layer",0,0,G_OPTION_ARG_STRING,&layer,"Layer-shell role","background|bottom|top|overlay"},
         {"anchors",0,0,G_OPTION_ARG_STRING,&anchors,"Comma-separated layer anchors","LIST"},
@@ -24,6 +28,10 @@ int main(int argc,char **argv) {
         {"exclusive-keyboard",0,0,G_OPTION_ARG_NONE,&keyboard,"Request layer keyboard focus",NULL},
         {"scale",0,0,G_OPTION_ARG_DOUBLE,&scale,"Override device pixel ratio","N"},
         {"refresh-mhz",0,0,G_OPTION_ARG_INT,&refresh,"Override refresh in millihertz","N"},
+        {"resize-hz",0,0,G_OPTION_ARG_INT,&resize_hz,"Maximum XDG resize updates per second (0 uncapped)","N"},
+        {"swap-interval",0,0,G_OPTION_ARG_INT,&swap_interval,"EGL swap interval (0 or 1)","N"},
+        {"trace-frames",0,0,G_OPTION_ARG_NONE,&trace_frames,"Log slow swaps and resize lock waits",NULL},
+        {"msaa",0,0,G_OPTION_ARG_INT,&msaa,"Framebuffer MSAA samples (0, 2, 4, 8)","N"},
         {"lead-us",0,0,G_OPTION_ARG_INT,&lead,"Vsync render lead in microseconds","N"},
         {"duration-ms",0,0,G_OPTION_ARG_INT,&duration,"Exit after a smoke-test interval","N"},
         {"no-impeller",0,0,G_OPTION_ARG_NONE,&no_impeller,"Use Skia instead of Impeller",NULL},
@@ -45,12 +53,25 @@ int main(int argc,char **argv) {
     c.width=width; c.height=height; c.fullscreen=fullscreen;
     c.exclusive_zone=zone; c.exclusive_keyboard=keyboard;
     c.scale=scale; c.refresh_mhz=refresh; c.lead_us=lead;
+    if (msaa!=0 && msaa!=2 && msaa!=4 && msaa!=8) { fputs("Invalid MSAA sample count\n",stderr); return 2; }
+    if (swap_interval<0 || swap_interval>1) { fputs("Invalid swap interval\n",stderr); return 2; }
+    if (resize_hz<0 || resize_hz>1000) { fputs("Invalid resize rate\n",stderr); return 2; }
+    c.resize_hz=resize_hz;
+    c.swap_interval=swap_interval; c.trace_frames=trace_frames;
+    c.msaa_samples=msaa;
     c.duration_ms=duration; c.enable_impeller=!no_impeller;
+    if (decoration) {
+        if (!strcmp(decoration,"auto")) c.decoration=WF_DECORATION_AUTO;
+        else if (!strcmp(decoration,"server")) c.decoration=WF_DECORATION_SERVER;
+        else if (!strcmp(decoration,"none")) c.decoration=WF_DECORATION_NONE;
+        else { fputs("Invalid decoration mode\n",stderr); return 2; }
+    }
     if (layer) {
         const char *names[]={"background","bottom","top","overlay"};
         int i;
         for(i=0;i<4;i++) if (!strcmp(layer,names[i])) break;
         if(i==4 || fullscreen) { fputs("Invalid layer or fullscreen combination\n",stderr); return 2; }
+        if (c.decoration==WF_DECORATION_SERVER) { fputs("Layer surfaces cannot have server decorations\n",stderr); return 2; }
         c.role=WF_LAYER; c.layer=i;
         if(anchors) {
             gchar **parts=g_strsplit(anchors,",",-1);
@@ -70,6 +91,6 @@ int main(int argc,char **argv) {
     }
     int rc=wf_host_run(&c);
     g_option_context_free(parser);
-    g_free(assets);g_free(icu);g_free(aot);g_free(title);g_free(app_id);g_free(layer);g_free(anchors);
+    g_free(assets);g_free(icu);g_free(aot);g_free(title);g_free(app_id);g_free(layer);g_free(anchors);g_free(decoration);
     return rc;
 }

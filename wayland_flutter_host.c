@@ -3,6 +3,7 @@
 #include "wayland_flutter_input.h"
 #include "wayland_flutter_clock.h"
 #include "xdg-shell.h"
+#include "xdg-decoration.h"
 #include "wlr-layer-shell.h"
 #include "presentation-time.h"
 #include "viewporter.h"
@@ -46,6 +47,8 @@ struct WfHost {
     struct xdg_wm_base *wm;
     struct xdg_surface *xdg;
     struct xdg_toplevel *toplevel;
+    struct zxdg_decoration_manager_v1 *decoration_manager;
+    struct zxdg_toplevel_decoration_v1 *decoration;
     struct zwlr_layer_shell_v1 *layer_shell;
     struct zwlr_layer_surface_v1 *layer_surface;
     struct wp_presentation *presentation;
@@ -72,6 +75,12 @@ struct WfHost {
     int integer_scale;
     double scale;
     bool configured, closed, stopping, swap_initialized;
+    gint64 swap_report, swap_sum, swap_max, resize_report, resize_max;
+    unsigned swap_count, resize_count, configure_count;
+    bool xdg_resize_pending;
+    uint32_t xdg_resize_serial;
+    int xdg_resize_w, xdg_resize_h;
+    gint64 xdg_resize_last;
 };
 
 static volatile sig_atomic_t interrupted;
@@ -92,7 +101,7 @@ void wf_host_config_init(WfHostConfig *c) {
     *c = (WfHostConfig){
         .title = "Flutter", .app_id = "flutter-wayland",
         .role = WF_XDG, .layer = WF_TOP, .width = 960, .height = 540,
-        .enable_impeller = true, .lead_us = 6500
+        .enable_impeller = true, .lead_us = 6500, .msaa_samples = 4, .swap_interval = 1, .resize_hz = 60
     };
 }
 
@@ -106,7 +115,7 @@ static void metrics(WfHost *h) {
     wf_input_set_target(h->input, h->surface, h->engine, h->scale, 0);
 }
 
-static void resize(WfHost *h) {
+static void resize_with_ack(WfHost *h, bool ack, uint32_t serial) {
     if (!h->surface || !h->configured) return;
     double scale = h->config.scale > 0 ? h->config.scale :
         (h->fractional_scale ? h->fractional_scale / 120.0 : MAX(1, h->integer_scale));
@@ -114,7 +123,10 @@ static void resize(WfHost *h) {
     int w = MAX(1, (int)llround(h->logical_w * scale));
     int ht = MAX(1, (int)llround(h->logical_h * scale));
     bool changed = w != h->pixel_w || ht != h->pixel_h || scale != h->scale;
+    gint64 lock_start=g_get_monotonic_time();
     g_mutex_lock(&h->surface_lock);
+    gint64 lock_wait=g_get_monotonic_time()-lock_start;
+    if (ack) xdg_surface_ack_configure(h->xdg,serial);
     h->scale = scale; h->pixel_w = w; h->pixel_h = ht;
     if (h->viewport) {
         wl_surface_set_buffer_scale(h->surface, 1);
@@ -122,8 +134,21 @@ static void resize(WfHost *h) {
     } else wl_surface_set_buffer_scale(h->surface, (int)scale);
     if (changed && h->window) wl_egl_window_resize(h->window, w, ht, 0, 0);
     g_mutex_unlock(&h->surface_lock);
+    if (h->config.trace_frames && changed) {
+        gint64 now=g_get_monotonic_time();
+        if (!h->resize_report) h->resize_report=now;
+        h->resize_count++;
+        h->resize_max=MAX(h->resize_max,lock_wait);
+        if (now-h->resize_report>=G_USEC_PER_SEC || lock_wait>=20000) {
+            fprintf(stderr,"WF_RESIZE n=%u configures=%u logical=%dx%d buffer=%dx%d max_lock_us=%" G_GINT64_FORMAT "\n",
+                h->resize_count,h->configure_count,h->logical_w,h->logical_h,w,ht,h->resize_max);
+            h->resize_report=now; h->resize_count=0; h->configure_count=0; h->resize_max=0;
+        }
+    }
     if (changed) metrics(h);
 }
+
+static void resize(WfHost *h) { resize_with_ack(h,false,0); }
 
 static void update_output(WfHost *h) {
     int scale = 1;
@@ -228,6 +253,11 @@ static void wm_ping(void *d, struct xdg_wm_base *wm, uint32_t serial) {
     (void)d; xdg_wm_base_pong(wm, serial);
 }
 static const struct xdg_wm_base_listener wm_listener = {.ping=wm_ping};
+static void decoration_configure(void *d, struct zxdg_toplevel_decoration_v1 *obj, uint32_t mode) {
+    (void)d; (void)obj;
+    fprintf(stderr,"XDG decoration: %s (compositor selected)\n", mode==ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE?"server-side":"client-side (no native frame drawn)");
+}
+static const struct zxdg_toplevel_decoration_v1_listener decoration_listener = {.configure=decoration_configure};
 static void top_configure(void *d, struct xdg_toplevel *top, int32_t w, int32_t ht,
     struct wl_array *states) {
     (void)top; (void)states; WfHost *h = d;
@@ -237,12 +267,32 @@ static void top_close(void *d, struct xdg_toplevel *top) { (void)top; wf_host_re
 static const struct xdg_toplevel_listener top_listener = {
     .configure=top_configure, .close=top_close
 };
+/* Keep only the newest configure until the next resize slot. The first
+ * configure is synchronous so that the initial EGL surface has a size. */
+static void apply_xdg_resize(WfHost *h) {
+    h->logical_w=h->xdg_resize_w;
+    h->logical_h=h->xdg_resize_h;
+    h->xdg_resize_pending=false;
+    h->configured=true;
+    h->xdg_resize_last=g_get_monotonic_time();
+    resize_with_ack(h,true,h->xdg_resize_serial);
+}
+static int xdg_resize_delay(WfHost *h) {
+    if (!h->xdg_resize_pending) return 1000;
+    gint64 period=h->config.resize_hz ?
+        (G_USEC_PER_SEC+h->config.resize_hz-1)/h->config.resize_hz : 0;
+    gint64 left=h->xdg_resize_last+period-g_get_monotonic_time();
+    return left>0 ? (int)((left+999)/1000) : 0;
+}
 static void xdg_configure(void *d, struct xdg_surface *s, uint32_t serial) {
-    WfHost *h = d;
-    xdg_surface_ack_configure(s, serial);
-    if (h->pending_w > 0) h->logical_w = h->pending_w;
-    if (h->pending_h > 0) h->logical_h = h->pending_h;
-    h->configured = true; resize(h);
+    (void)s; WfHost *h=d;
+    int w=h->pending_w>0 ? h->pending_w : (h->xdg_resize_pending?h->xdg_resize_w:h->logical_w);
+    int ht=h->pending_h>0 ? h->pending_h : (h->xdg_resize_pending?h->xdg_resize_h:h->logical_h);
+    h->xdg_resize_w=w; h->xdg_resize_h=ht;
+    h->xdg_resize_serial=serial;
+    h->xdg_resize_pending=true;
+    h->configure_count++;
+    if (!h->configured) apply_xdg_resize(h);
 }
 static const struct xdg_surface_listener xdg_listener = {.configure=xdg_configure};
 static void layer_configure(void *d, struct zwlr_layer_surface_v1 *s,
@@ -267,6 +317,8 @@ static void global(void *d, struct wl_registry *r, uint32_t n, const char *s, ui
     else if (!strcmp(s, xdg_wm_base_interface.name) && !h->wm) {
         h->wm = wl_registry_bind(r,n,&xdg_wm_base_interface,1);
         xdg_wm_base_add_listener(h->wm,&wm_listener,h);
+    } else if (!strcmp(s,zxdg_decoration_manager_v1_interface.name) && !h->decoration_manager) {
+        h->decoration_manager=wl_registry_bind(r,n,&zxdg_decoration_manager_v1_interface,1);
     } else if (!strcmp(s,zwlr_layer_shell_v1_interface.name) && !h->layer_shell)
         h->layer_shell = wl_registry_bind(r,n,&zwlr_layer_shell_v1_interface,1);
     else if (!strcmp(s,wp_presentation_interface.name) && !h->presentation) {
@@ -330,6 +382,13 @@ static bool init_wayland(WfHost *h) {
         xdg_toplevel_add_listener(h->toplevel,&top_listener,h);
         xdg_toplevel_set_title(h->toplevel,h->config.title);
         xdg_toplevel_set_app_id(h->toplevel,h->config.app_id);
+        if (h->decoration_manager) {
+            h->decoration=zxdg_decoration_manager_v1_get_toplevel_decoration(h->decoration_manager,h->toplevel);
+            zxdg_toplevel_decoration_v1_add_listener(h->decoration,&decoration_listener,h);
+            zxdg_toplevel_decoration_v1_set_mode(h->decoration,h->config.decoration==WF_DECORATION_NONE ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        } else {
+            fprintf(stderr,"XDG decoration protocol unavailable; using undecorated window\n");
+        }
         if (h->config.fullscreen) xdg_toplevel_set_fullscreen(h->toplevel,NULL);
     }
     wl_surface_commit(h->surface);
@@ -345,8 +404,13 @@ static bool make_current(void *d) {
     if (!eglMakeCurrent(h->egl,h->render_surface,h->render_surface,h->render_context)) return false;
     if (!h->swap_initialized) {
         h->swap_initialized=true;
-        eglSwapInterval(h->egl,1);
+        if (!eglSwapInterval(h->egl,h->config.swap_interval)) fprintf(stderr,"EGL swap interval request failed\n");
+        fprintf(stderr,"EGL swap interval requested=%u\n",h->config.swap_interval);
         fprintf(stderr,"GL_RENDERER=%s\n",(const char *)glGetString(GL_RENDERER));
+        GLint actual_samples=0, sample_buffers=0;
+        glGetIntegerv(GL_SAMPLES,&actual_samples);
+        glGetIntegerv(GL_SAMPLE_BUFFERS,&sample_buffers);
+        fprintf(stderr,"GL framebuffer: samples=%d buffers=%d\n",actual_samples,sample_buffers);
     }
     return true;
 }
@@ -365,7 +429,19 @@ static bool present(void *d) {
         struct wp_presentation_feedback *f=wp_presentation_feedback(h->presentation,h->surface);
         wp_presentation_feedback_add_listener(f,&feedback_listener,h);
     }
+    gint64 swap_start=g_get_monotonic_time();
     bool ok=eglSwapBuffers(h->egl,h->render_surface);
+    gint64 swap_us=g_get_monotonic_time()-swap_start;
+    if (h->config.trace_frames) {
+        gint64 now=g_get_monotonic_time();
+        if (!h->swap_report) h->swap_report=now;
+        h->swap_count++; h->swap_sum+=swap_us; h->swap_max=MAX(h->swap_max,swap_us);
+        if (now-h->swap_report>=G_USEC_PER_SEC || swap_us>=30000) {
+            fprintf(stderr,"WF_SWAP n=%u mean_us=%" G_GINT64_FORMAT " max_us=%" G_GINT64_FORMAT "\n",
+                h->swap_count,h->swap_sum/h->swap_count,h->swap_max);
+            h->swap_report=now; h->swap_count=0; h->swap_sum=0; h->swap_max=0;
+        }
+    }
     g_mutex_unlock(&h->surface_lock);
     wake(h);
     return ok;
@@ -376,11 +452,22 @@ static bool init_egl(WfHost *h) {
         return false;
     EGLint attrs[]={EGL_SURFACE_TYPE,EGL_WINDOW_BIT|EGL_PBUFFER_BIT,
         EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,
-        EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_STENCIL_SIZE,8,EGL_NONE};
+        EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_STENCIL_SIZE,8,
+        EGL_SAMPLE_BUFFERS,0,EGL_SAMPLES,0,EGL_NONE};
     EGLint ctx[]={EGL_CONTEXT_CLIENT_VERSION,2,EGL_NONE};
     EGLint pb[]={EGL_WIDTH,1,EGL_HEIGHT,1,EGL_NONE};
     EGLConfig config; EGLint n;
-    if (!eglChooseConfig(h->egl,attrs,&config,1,&n) || !n) return false;
+    unsigned samples=h->config.enable_impeller ? h->config.msaa_samples : 0;
+    for (;;) {
+        attrs[sizeof(attrs)/sizeof(attrs[0])-4]=samples ? 1 : 0;
+        attrs[sizeof(attrs)/sizeof(attrs[0])-2]=samples;
+        if (eglChooseConfig(h->egl,attrs,&config,1,&n) && n) break;
+        if (!samples) return false;
+        samples=samples>2 ? samples/2 : 0;
+    }
+    EGLint actual=0;
+    eglGetConfigAttrib(h->egl,config,EGL_SAMPLES,&actual);
+    fprintf(stderr,"EGL samples=%d (requested %u)\n",actual,h->config.msaa_samples);
     h->window=wl_egl_window_create(h->surface,h->pixel_w,h->pixel_h);
     if (!h->window) return false;
     h->render_surface=eglCreateWindowSurface(h->egl,config,(EGLNativeWindowType)h->window,NULL);
@@ -466,7 +553,9 @@ static int event_loop(WfHost *h) {
         (uint64_t)h->config.duration_ms*1000000 : 0;
     while (!h->closed && !interrupted) {
         if (wl_display_dispatch_pending(h->display)<0) return 1;
+        if (h->xdg_resize_pending && xdg_resize_delay(h)==0) apply_xdg_resize(h);
         int wait=run_jobs(h);
+        wait=MIN(wait,xdg_resize_delay(h));
         if (h->closed || interrupted) break;
         if (end) {
             uint64_t now=FlutterEngineGetCurrentTime();
@@ -509,6 +598,7 @@ static void destroy(WfHost *h) {
     if (h->window) wl_egl_window_destroy(h->window);
     if (h->fractional) wp_fractional_scale_v1_destroy(h->fractional);
     if (h->viewport) wp_viewport_destroy(h->viewport);
+    if (h->decoration) zxdg_toplevel_decoration_v1_destroy(h->decoration);
     if (h->toplevel) xdg_toplevel_destroy(h->toplevel);
     if (h->xdg) xdg_surface_destroy(h->xdg);
     if (h->layer_surface) zwlr_layer_surface_v1_destroy(h->layer_surface);
@@ -517,6 +607,7 @@ static void destroy(WfHost *h) {
     if (h->viewporter) wp_viewporter_destroy(h->viewporter);
     if (h->presentation) wp_presentation_destroy(h->presentation);
     if (h->layer_shell) wl_proxy_destroy((struct wl_proxy *)h->layer_shell);
+    if (h->decoration_manager) zxdg_decoration_manager_v1_destroy(h->decoration_manager);
     if (h->wm) xdg_wm_base_destroy(h->wm);
     for (guint i=0;i<h->outputs->len;i++) {
         Output *o=g_ptr_array_index(h->outputs,i); wl_output_destroy(o->proxy); g_free(o);
