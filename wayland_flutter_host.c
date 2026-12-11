@@ -2,6 +2,10 @@
 #include "wayland_flutter_host.h"
 #include "wayland_flutter_input.h"
 #include "wayland_flutter_clock.h"
+#include "wayland_flutter_cursor.h"
+#include "wayland_flutter_platform.h"
+#include "wayland_flutter_egl.h"
+#include "wayland_flutter_vulkan.h"
 #include "xdg-shell.h"
 #include "xdg-decoration.h"
 #include "wlr-layer-shell.h"
@@ -9,11 +13,9 @@
 #include "viewporter.h"
 #include "fractional-scale-v1.h"
 
-#include <EGL/egl.h>
-#include <GLES2/gl2.h>
-#include <wayland-egl.h>
 #include <glib.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -29,13 +31,44 @@ typedef struct {
     struct wl_output *proxy;
     uint32_t name;
     int scale, refresh;
-    bool entered;
 } Output;
+
+typedef struct WfView {
+    WfHost *host;
+    FlutterViewId id;
+    char *title, *app_id;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg;
+    struct xdg_toplevel *toplevel;
+    struct zxdg_toplevel_decoration_v1 *decoration;
+    struct zwlr_layer_surface_v1 *layer_surface;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_v1 *fractional;
+    GHashTable *outputs;
+    WfEglWindow *egl;
+    WfVkWindow *vk;
+    const FlutterPlatformMessageResponseHandle *open_response;
+    int logical_w, logical_h, pending_w, pending_h, pixel_w, pixel_h;
+    unsigned refresh_mhz, fractional_scale;
+    int integer_scale;
+    double scale;
+    bool configured, active, adding, closing, removing, presented;
+    bool xdg_resize_pending;
+    uint32_t xdg_resize_serial;
+    int xdg_resize_w, xdg_resize_h;
+    gint64 xdg_resize_last;
+} WfView;
+
+typedef enum { JOB_ENGINE, JOB_VSYNC, JOB_ADD_VIEW, JOB_REMOVE_VIEW, JOB_RETRY_FRAME } JobType;
 
 typedef struct {
     uint64_t deadline;
-    bool vsync;
-    union { FlutterTask task; intptr_t baton; };
+    JobType type;
+    union {
+        FlutterTask task;
+        intptr_t baton;
+        struct { WfView *view; bool success; } result;
+    };
 } Job;
 
 struct WfHost {
@@ -43,44 +76,32 @@ struct WfHost {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
-    struct wl_surface *surface;
     struct xdg_wm_base *wm;
-    struct xdg_surface *xdg;
-    struct xdg_toplevel *toplevel;
     struct zxdg_decoration_manager_v1 *decoration_manager;
-    struct zxdg_toplevel_decoration_v1 *decoration;
     struct zwlr_layer_shell_v1 *layer_shell;
-    struct zwlr_layer_surface_v1 *layer_surface;
     struct wp_presentation *presentation;
     struct wp_viewporter *viewporter;
-    struct wp_viewport *viewport;
     struct wp_fractional_scale_manager_v1 *fractional_manager;
-    struct wp_fractional_scale_v1 *fractional;
-    GPtrArray *outputs;
+    GPtrArray *outputs, *views;
+    WfView *primary;
+    FlutterViewId last_view_id;
     WfInput *input;
+    WfCursor *cursor;
+    WfPlatform *desktop;
     WfFrameClock clock;
     clockid_t presentation_clock;
-    struct wl_egl_window *window;
-    EGLDisplay egl;
-    EGLContext render_context, resource_context;
-    EGLSurface render_surface, resource_surface;
+    WfEgl *egl;
+    WfVulkan *vk;
     FlutterEngine engine;
     FlutterEngineAOTData aot;
     GThread *platform;
     GMutex jobs_lock, surface_lock;
     GQueue jobs;
     int wake_fd;
-    int logical_w, logical_h, pending_w, pending_h, pixel_w, pixel_h;
-    unsigned refresh_mhz, fractional_scale;
-    int integer_scale;
-    double scale;
-    bool configured, closed, stopping, swap_initialized;
+    gint retry_scheduled, render_failed;
+    bool closed, stopping;
     gint64 swap_report, swap_sum, swap_max, resize_report, resize_max;
     unsigned swap_count, resize_count, configure_count;
-    bool xdg_resize_pending;
-    uint32_t xdg_resize_serial;
-    int xdg_resize_w, xdg_resize_h;
-    gint64 xdg_resize_last;
 };
 
 static volatile sig_atomic_t interrupted;
@@ -92,10 +113,53 @@ static void wake(WfHost *h) {
         perror("eventfd");
 }
 
+static void enqueue(WfHost *h, Job *job);
+
 FlutterEngine wf_host_engine(WfHost *h) { return h->engine; }
-struct wl_surface *wf_host_surface(WfHost *h) { return h->surface; }
+WfEgl *wf_host_egl(WfHost *h) { return h->egl; }
 struct wl_compositor *wf_host_compositor(WfHost *h) { return h->compositor; }
 void wf_host_request_close(WfHost *h) { h->closed = true; wake(h); }
+
+static WfView *find_view(WfHost *h, FlutterViewId id) {
+    for (guint i = 0; i < h->views->len; i++) {
+        WfView *v = g_ptr_array_index(h->views, i);
+        if (v->id == id) return v;
+    }
+    return NULL;
+}
+
+struct wl_surface *wf_host_view_surface(WfHost *h, FlutterViewId id) {
+    WfView *v = find_view(h, id);
+    return v && v->active && !v->closing ? v->surface : NULL;
+}
+
+struct wl_surface *wf_host_surface(WfHost *h) { return h->primary ? h->primary->surface : NULL; }
+
+static bool input_view(void *data, struct wl_surface *surface, double *scale, FlutterViewId *id) {
+    WfHost *h = data;
+    if (!surface) return false;
+    for (guint i = 0; i < h->views->len; i++) {
+        WfView *v = g_ptr_array_index(h->views, i);
+        if (v->surface == surface && v->active && !v->closing) {
+            if (scale) *scale = v->scale;
+            if (id) *id = v->id;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool wf_host_view_from_surface(WfHost *h, struct wl_surface *surface, FlutterViewId *id) {
+    return input_view(h, surface, NULL, id);
+}
+
+static void cursor_target(void *data, struct wl_pointer *pointer, uint32_t serial, bool entered) {
+    WfHost *h = data;
+    double scale;
+    if (entered && input_view(h, wf_input_pointer_surface(h->input), &scale, NULL))
+        wf_cursor_scale(h->cursor, scale);
+    wf_cursor_pointer(h->cursor, pointer, serial, entered);
+}
 
 void wf_host_config_init(WfHostConfig *c) {
     *c = (WfHostConfig){
@@ -105,58 +169,63 @@ void wf_host_config_init(WfHostConfig *c) {
     };
 }
 
-static void metrics(WfHost *h) {
-    if (!h->engine) return;
-    FlutterWindowMetricsEvent m = {
-        .struct_size = sizeof(m), .width = h->pixel_w, .height = h->pixel_h,
-        .pixel_ratio = h->scale, .view_id = 0
-    };
-    FlutterEngineSendWindowMetricsEvent(h->engine, &m);
-    wf_input_set_target(h->input, h->surface, h->engine, h->scale, 0);
+static FlutterWindowMetricsEvent view_metrics(WfView *v) {
+    return (FlutterWindowMetricsEvent){.struct_size = sizeof(FlutterWindowMetricsEvent),
+        .width = v->pixel_w, .height = v->pixel_h, .pixel_ratio = v->scale, .view_id = v->id};
 }
 
-static void resize_with_ack(WfHost *h, bool ack, uint32_t serial) {
-    if (!h->surface || !h->configured) return;
+static void metrics(WfView *v) {
+    WfHost *h = v->host;
+    if (!h->engine || !v->active || v->closing) return;
+    FlutterWindowMetricsEvent m = view_metrics(v);
+    FlutterEngineSendWindowMetricsEvent(h->engine, &m);
+    if (wf_input_pointer_surface(h->input) == v->surface) wf_cursor_scale(h->cursor, v->scale);
+}
+
+static void resize_with_ack(WfView *v, bool ack, uint32_t serial) {
+    WfHost *h = v->host;
+    if (!v->surface || !v->configured || v->closing) return;
     double scale = h->config.scale > 0 ? h->config.scale :
-        (h->fractional_scale ? h->fractional_scale / 120.0 : MAX(1, h->integer_scale));
-    if (!h->viewport) scale = ceil(scale);
-    int w = MAX(1, (int)llround(h->logical_w * scale));
-    int ht = MAX(1, (int)llround(h->logical_h * scale));
-    bool changed = w != h->pixel_w || ht != h->pixel_h || scale != h->scale;
-    gint64 lock_start=g_get_monotonic_time();
+        (v->fractional_scale ? v->fractional_scale / 120.0 : MAX(1, v->integer_scale));
+    scale = CLAMP(scale, 0.1, 8.0);
+    if (!v->viewport) scale = ceil(scale);
+    int w = MAX(1, (int)llround(MIN(v->logical_w * scale, INT_MAX)));
+    int ht = MAX(1, (int)llround(MIN(v->logical_h * scale, INT_MAX)));
+    bool changed = w != v->pixel_w || ht != v->pixel_h || scale != v->scale;
+    gint64 lock_start = g_get_monotonic_time();
     g_mutex_lock(&h->surface_lock);
-    gint64 lock_wait=g_get_monotonic_time()-lock_start;
-    if (ack) xdg_surface_ack_configure(h->xdg,serial);
-    h->scale = scale; h->pixel_w = w; h->pixel_h = ht;
-    if (h->viewport) {
-        wl_surface_set_buffer_scale(h->surface, 1);
-        wp_viewport_set_destination(h->viewport, h->logical_w, h->logical_h);
-    } else wl_surface_set_buffer_scale(h->surface, (int)scale);
-    if (changed && h->window) wl_egl_window_resize(h->window, w, ht, 0, 0);
+    gint64 lock_wait = g_get_monotonic_time() - lock_start;
+    if (ack) xdg_surface_ack_configure(v->xdg, serial);
+    v->scale = scale; v->pixel_w = w; v->pixel_h = ht;
+    if (v->viewport) {
+        wl_surface_set_buffer_scale(v->surface, 1);
+        wp_viewport_set_destination(v->viewport, v->logical_w, v->logical_h);
+    } else wl_surface_set_buffer_scale(v->surface, (int)scale);
+    if (changed && v->egl) wf_egl_window_resize(v->egl, w, ht);
     g_mutex_unlock(&h->surface_lock);
     if (h->config.trace_frames && changed) {
-        gint64 now=g_get_monotonic_time();
-        if (!h->resize_report) h->resize_report=now;
+        gint64 now = g_get_monotonic_time();
+        if (!h->resize_report) h->resize_report = now;
         h->resize_count++;
-        h->resize_max=MAX(h->resize_max,lock_wait);
-        if (now-h->resize_report>=G_USEC_PER_SEC || lock_wait>=20000) {
-            fprintf(stderr,"WF_RESIZE n=%u configures=%u logical=%dx%d buffer=%dx%d max_lock_us=%" G_GINT64_FORMAT "\n",
-                h->resize_count,h->configure_count,h->logical_w,h->logical_h,w,ht,h->resize_max);
+        h->resize_max = MAX(h->resize_max, lock_wait);
+        if (now-h->resize_report >= G_USEC_PER_SEC || lock_wait >= 20000) {
+            fprintf(stderr, "WF_RESIZE n=%u configures=%u view=%" G_GINT64_FORMAT
+                " logical=%dx%d buffer=%dx%d max_lock_us=%" G_GINT64_FORMAT "\n",
+                h->resize_count, h->configure_count, (gint64)v->id, v->logical_w, v->logical_h, w, ht, h->resize_max);
             h->resize_report=now; h->resize_count=0; h->configure_count=0; h->resize_max=0;
         }
     }
-    if (changed) metrics(h);
+    if (changed) metrics(v);
 }
 
-static void resize(WfHost *h) { resize_with_ack(h,false,0); }
-
-static void update_output(WfHost *h) {
+static void update_output(WfView *v) {
+    WfHost *h = v->host;
     int scale = 1;
     unsigned refresh = 60000;
     bool have = false;
     for (guint i = 0; i < h->outputs->len; i++) {
         Output *o = g_ptr_array_index(h->outputs, i);
-        if (o->entered) {
+        if (g_hash_table_contains(v->outputs, o->proxy)) {
             scale = MAX(scale, o->scale);
             refresh = have ? MAX(refresh, (unsigned)o->refresh) : (unsigned)o->refresh;
             have = true;
@@ -167,15 +236,15 @@ static void update_output(WfHost *h) {
         scale = o->scale; refresh = o->refresh;
     }
     if (h->config.refresh_mhz) refresh = h->config.refresh_mhz;
-    if (refresh != h->refresh_mhz || !h->clock.period_ns) {
-        h->refresh_mhz = refresh;
+    if (v == h->primary && (refresh != v->refresh_mhz || !h->clock.period_ns)) {
         h->clock = (WfFrameClock){
             .period_ns = UINT64_C(1000000000000) / MAX(1u, refresh),
             .lead_ns = (uint64_t)h->config.lead_us * 1000
         };
     }
-    h->integer_scale = MAX(1, scale);
-    resize(h);
+    v->refresh_mhz = refresh;
+    v->integer_scale = MAX(1, scale);
+    resize_with_ack(v, false, 0);
 }
 
 static void output_geometry(void *d, struct wl_output *o, int32_t x, int32_t y,
@@ -192,29 +261,29 @@ static void output_scale(void *d, struct wl_output *o, int32_t scale) {
     (void)o; ((Output *)d)->scale = MAX(1, scale);
 }
 static void output_done(void *d, struct wl_output *o) {
-    (void)o; update_output(((Output *)d)->host);
+    (void)o; WfHost *h = ((Output *)d)->host;
+    for (guint i = 0; i < h->views->len; i++) update_output(g_ptr_array_index(h->views, i));
 }
 static const struct wl_output_listener output_listener = {
     .geometry=output_geometry, .mode=output_mode, .done=output_done, .scale=output_scale
 };
-static void surface_output(WfHost *h, struct wl_output *out, bool entered) {
-    for (guint i = 0; i < h->outputs->len; i++) {
-        Output *o = g_ptr_array_index(h->outputs, i);
-        if (o->proxy == out) o->entered = entered;
-    }
-    update_output(h);
-}
 static void surface_enter(void *d, struct wl_surface *s, struct wl_output *o) {
-    (void)s; surface_output(d, o, true);
+    (void)s; WfView *v = d;
+    g_hash_table_add(v->outputs, o);
+    update_output(v);
 }
 static void surface_leave(void *d, struct wl_surface *s, struct wl_output *o) {
-    (void)s; surface_output(d, o, false);
+    (void)s; WfView *v = d;
+    g_hash_table_remove(v->outputs, o);
+    update_output(v);
 }
 static const struct wl_surface_listener surface_listener = {
     .enter=surface_enter, .leave=surface_leave
 };
 static void preferred_scale(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale) {
-    (void)f; WfHost *h = d; h->fractional_scale = scale; resize(h);
+    (void)f; WfView *v = d;
+    v->fractional_scale = scale;
+    resize_with_ack(v, false, 0);
 }
 static const struct wp_fractional_scale_v1_listener fractional_listener = {
     .preferred_scale=preferred_scale
@@ -260,51 +329,56 @@ static void decoration_configure(void *d, struct zxdg_toplevel_decoration_v1 *ob
 static const struct zxdg_toplevel_decoration_v1_listener decoration_listener = {.configure=decoration_configure};
 static void top_configure(void *d, struct xdg_toplevel *top, int32_t w, int32_t ht,
     struct wl_array *states) {
-    (void)top; (void)states; WfHost *h = d;
-    h->pending_w = w; h->pending_h = ht;
+    (void)top; (void)states; WfView *v = d;
+    v->pending_w = w; v->pending_h = ht;
 }
-static void top_close(void *d, struct xdg_toplevel *top) { (void)top; wf_host_request_close(d); }
+static void top_close(void *d, struct xdg_toplevel *top) {
+    (void)top;
+    WfView *v = d;
+    if (v->id == 0) wf_platform_request_exit(v->host->desktop);
+    else wf_host_close_window(v->host, v->id);
+}
 static const struct xdg_toplevel_listener top_listener = {
     .configure=top_configure, .close=top_close
 };
 /* Keep only the newest configure until the next resize slot. The first
  * configure is synchronous so that the initial EGL surface has a size. */
-static void apply_xdg_resize(WfHost *h) {
-    h->logical_w=h->xdg_resize_w;
-    h->logical_h=h->xdg_resize_h;
-    h->xdg_resize_pending=false;
-    h->configured=true;
-    h->xdg_resize_last=g_get_monotonic_time();
-    resize_with_ack(h,true,h->xdg_resize_serial);
+static void apply_xdg_resize(WfView *v) {
+    v->logical_w=v->xdg_resize_w;
+    v->logical_h=v->xdg_resize_h;
+    v->xdg_resize_pending=false;
+    v->configured=true;
+    v->xdg_resize_last=g_get_monotonic_time();
+    resize_with_ack(v,true,v->xdg_resize_serial);
 }
-static int xdg_resize_delay(WfHost *h) {
-    if (!h->xdg_resize_pending) return 1000;
-    gint64 period=h->config.resize_hz ?
-        (G_USEC_PER_SEC+h->config.resize_hz-1)/h->config.resize_hz : 0;
-    gint64 left=h->xdg_resize_last+period-g_get_monotonic_time();
+static int xdg_resize_delay(WfView *v) {
+    if (!v->xdg_resize_pending) return 1000;
+    gint64 period=v->host->config.resize_hz ?
+        (G_USEC_PER_SEC+v->host->config.resize_hz-1)/v->host->config.resize_hz : 0;
+    gint64 left=v->xdg_resize_last+period-g_get_monotonic_time();
     return left>0 ? (int)((left+999)/1000) : 0;
 }
 static void xdg_configure(void *d, struct xdg_surface *s, uint32_t serial) {
-    (void)s; WfHost *h=d;
-    int w=h->pending_w>0 ? h->pending_w : (h->xdg_resize_pending?h->xdg_resize_w:h->logical_w);
-    int ht=h->pending_h>0 ? h->pending_h : (h->xdg_resize_pending?h->xdg_resize_h:h->logical_h);
-    h->xdg_resize_w=w; h->xdg_resize_h=ht;
-    h->xdg_resize_serial=serial;
-    h->xdg_resize_pending=true;
-    h->configure_count++;
-    if (!h->configured) apply_xdg_resize(h);
+    (void)s; WfView *v=d;
+    int w=v->pending_w>0 ? v->pending_w : (v->xdg_resize_pending?v->xdg_resize_w:v->logical_w);
+    int ht=v->pending_h>0 ? v->pending_h : (v->xdg_resize_pending?v->xdg_resize_h:v->logical_h);
+    v->xdg_resize_w=w; v->xdg_resize_h=ht;
+    v->xdg_resize_serial=serial;
+    v->xdg_resize_pending=true;
+    v->host->configure_count++;
+    if (!v->configured) apply_xdg_resize(v);
 }
 static const struct xdg_surface_listener xdg_listener = {.configure=xdg_configure};
 static void layer_configure(void *d, struct zwlr_layer_surface_v1 *s,
     uint32_t serial, uint32_t w, uint32_t ht) {
-    WfHost *h = d;
+    WfView *v = d;
     zwlr_layer_surface_v1_ack_configure(s, serial);
-    if (w) h->logical_w = w;
-    if (ht) h->logical_h = ht;
-    h->configured = true; resize(h);
+    if (w) v->logical_w = w;
+    if (ht) v->logical_h = ht;
+    v->configured = true; resize_with_ack(v, false, 0);
 }
 static void layer_close(void *d, struct zwlr_layer_surface_v1 *s) {
-    (void)s; wf_host_request_close(d);
+    (void)s; WfView *v = d; wf_host_request_close(v->host);
 }
 static const struct zwlr_layer_surface_v1_listener layer_listener = {
     .configure=layer_configure, .closed=layer_close
@@ -334,16 +408,24 @@ static void global(void *d, struct wl_registry *r, uint32_t n, const char *s, ui
         o->proxy=wl_registry_bind(r,n,&wl_output_interface,2);
         wl_output_add_listener(o->proxy,&output_listener,o);
         g_ptr_array_add(h->outputs,o);
-    } else wf_input_bind_global(h->input,r,n,s,v);
+    } else if (!wf_platform_bind_global(h->desktop,r,n,s,v) && !wf_cursor_bind_global(h->cursor,r,n,s,v))
+        wf_input_bind_global(h->input,r,n,s,v);
 }
 static void global_remove(void *d, struct wl_registry *r, uint32_t n) {
     (void)r; WfHost *h = d;
+    wf_input_remove_global(h->input,n);
     for (guint i=0; i<h->outputs->len; i++) {
         Output *o=g_ptr_array_index(h->outputs,i);
         if (o->name==n) {
+            g_ptr_array_remove_index(h->outputs, i);
+            for (guint j = 0; j < h->views->len; j++) {
+                WfView *v = g_ptr_array_index(h->views, j);
+                g_hash_table_remove(v->outputs, o->proxy);
+                update_output(v);
+            }
             wl_output_destroy(o->proxy);
-            g_ptr_array_remove_index(h->outputs,i); g_free(o);
-            update_output(h); break;
+            g_free(o);
+            break;
         }
     }
 }
@@ -358,124 +440,211 @@ static bool init_wayland(WfHost *h) {
     if (!h->compositor || (h->config.role==WF_LAYER ? !h->layer_shell : !h->wm)) {
         fprintf(stderr,"Required Wayland surface role is unavailable\n"); return false;
     }
-    h->surface=wl_compositor_create_surface(h->compositor);
-    wl_surface_add_listener(h->surface,&surface_listener,h);
-    if (h->viewporter) h->viewport=wp_viewporter_get_viewport(h->viewporter,h->surface);
-    if (h->fractional_manager && h->viewport) {
-        h->fractional=wp_fractional_scale_manager_v1_get_fractional_scale(h->fractional_manager,h->surface);
-        wp_fractional_scale_v1_add_listener(h->fractional,&fractional_listener,h);
-    }
-    if (h->config.role==WF_LAYER) {
-        h->layer_surface=zwlr_layer_shell_v1_get_layer_surface(h->layer_shell,h->surface,NULL,
-            h->config.layer,h->config.app_id);
-        zwlr_layer_surface_v1_add_listener(h->layer_surface,&layer_listener,h);
-        zwlr_layer_surface_v1_set_size(h->layer_surface,h->config.width,h->config.height);
-        zwlr_layer_surface_v1_set_anchor(h->layer_surface,h->config.anchors);
-        zwlr_layer_surface_v1_set_exclusive_zone(h->layer_surface,h->config.exclusive_zone);
-        zwlr_layer_surface_v1_set_keyboard_interactivity(h->layer_surface,h->config.exclusive_keyboard ?
-            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE :
-            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-    } else {
-        h->xdg=xdg_wm_base_get_xdg_surface(h->wm,h->surface);
-        xdg_surface_add_listener(h->xdg,&xdg_listener,h);
-        h->toplevel=xdg_surface_get_toplevel(h->xdg);
-        xdg_toplevel_add_listener(h->toplevel,&top_listener,h);
-        xdg_toplevel_set_title(h->toplevel,h->config.title);
-        xdg_toplevel_set_app_id(h->toplevel,h->config.app_id);
-        if (h->decoration_manager) {
-            h->decoration=zxdg_decoration_manager_v1_get_toplevel_decoration(h->decoration_manager,h->toplevel);
-            zxdg_toplevel_decoration_v1_add_listener(h->decoration,&decoration_listener,h);
-            zxdg_toplevel_decoration_v1_set_mode(h->decoration,h->config.decoration==WF_DECORATION_NONE ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-        } else {
-            fprintf(stderr,"XDG decoration protocol unavailable; using undecorated window\n");
-        }
-        if (h->config.fullscreen) xdg_toplevel_set_fullscreen(h->toplevel,NULL);
-    }
-    wl_surface_commit(h->surface);
-    while (!h->configured && !h->closed && !interrupted)
-        if (wl_display_dispatch(h->display)<0) return false;
-    if (!h->configured || h->closed || interrupted) return false;
-    update_output(h);
     return true;
 }
 
-static bool make_current(void *d) {
-    WfHost *h=d;
-    if (!eglMakeCurrent(h->egl,h->render_surface,h->render_surface,h->render_context)) return false;
-    if (!h->swap_initialized) {
-        h->swap_initialized=true;
-        if (!eglSwapInterval(h->egl,h->config.swap_interval)) fprintf(stderr,"EGL swap interval request failed\n");
-        fprintf(stderr,"EGL swap interval requested=%u\n",h->config.swap_interval);
-        fprintf(stderr,"GL_RENDERER=%s\n",(const char *)glGetString(GL_RENDERER));
-        GLint actual_samples=0, sample_buffers=0;
-        glGetIntegerv(GL_SAMPLES,&actual_samples);
-        glGetIntegerv(GL_SAMPLE_BUFFERS,&sample_buffers);
-        fprintf(stderr,"GL framebuffer: samples=%d buffers=%d\n",actual_samples,sample_buffers);
+static void destroy_view(WfView *v) {
+    WfHost *h = v->host;
+    if (v->surface) {
+        wf_input_forget_surface(h->input, v->surface);
+        wf_platform_forget_surface(h->desktop, v->surface);
     }
+    g_mutex_lock(&h->surface_lock);
+    g_ptr_array_remove_fast(h->views, v);
+    wf_egl_window_destroy(v->egl);
+    wf_vk_window_destroy(v->vk);
+    if (v->fractional) wp_fractional_scale_v1_destroy(v->fractional);
+    if (v->viewport) wp_viewport_destroy(v->viewport);
+    if (v->decoration) zxdg_toplevel_decoration_v1_destroy(v->decoration);
+    if (v->toplevel) xdg_toplevel_destroy(v->toplevel);
+    if (v->xdg) xdg_surface_destroy(v->xdg);
+    if (v->layer_surface) zwlr_layer_surface_v1_destroy(v->layer_surface);
+    if (v->surface) wl_surface_destroy(v->surface);
+    g_mutex_unlock(&h->surface_lock);
+    if (h->primary == v) h->primary = NULL;
+    g_hash_table_unref(v->outputs);
+    g_free(v->title);
+    g_free(v->app_id);
+    g_free(v);
+}
+
+static WfView *start_view(WfHost *h, FlutterViewId id, const WfWindowConfig *config) {
+    WfView *v = g_new0(WfView, 1);
+    v->host = h;
+    v->id = id;
+    v->title = g_strdup(config->title ? config->title : h->config.title);
+    v->app_id = g_strdup(config->app_id ? config->app_id : h->config.app_id);
+    v->logical_w = config->width > 0 ? config->width : (h->config.width > 0 ? h->config.width : 960);
+    v->logical_h = config->height > 0 ? config->height : (h->config.height > 0 ? h->config.height : 540);
+    v->integer_scale = 1;
+    v->outputs = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_mutex_lock(&h->surface_lock);
+    g_ptr_array_add(h->views, v);
+    if (id == 0) h->primary = v;
+    g_mutex_unlock(&h->surface_lock);
+    v->surface=wl_compositor_create_surface(h->compositor);
+    if (!v->surface) {
+        destroy_view(v);
+        return NULL;
+    }
+    wl_surface_add_listener(v->surface,&surface_listener,v);
+    if (h->viewporter) v->viewport=wp_viewporter_get_viewport(h->viewporter,v->surface);
+    if (h->fractional_manager && v->viewport) {
+        v->fractional=wp_fractional_scale_manager_v1_get_fractional_scale(h->fractional_manager,v->surface);
+        wp_fractional_scale_v1_add_listener(v->fractional,&fractional_listener,v);
+    }
+    if (id==0 && h->config.role==WF_LAYER) {
+        v->layer_surface=zwlr_layer_shell_v1_get_layer_surface(h->layer_shell,v->surface,NULL,
+            h->config.layer,v->app_id);
+        zwlr_layer_surface_v1_add_listener(v->layer_surface,&layer_listener,v);
+        zwlr_layer_surface_v1_set_size(v->layer_surface,h->config.width,h->config.height);
+        zwlr_layer_surface_v1_set_anchor(v->layer_surface,h->config.anchors);
+        zwlr_layer_surface_v1_set_exclusive_zone(v->layer_surface,h->config.exclusive_zone);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(v->layer_surface,h->config.exclusive_keyboard ?
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE :
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    } else {
+        v->xdg=xdg_wm_base_get_xdg_surface(h->wm,v->surface);
+        xdg_surface_add_listener(v->xdg,&xdg_listener,v);
+        v->toplevel=xdg_surface_get_toplevel(v->xdg);
+        xdg_toplevel_add_listener(v->toplevel,&top_listener,v);
+        xdg_toplevel_set_title(v->toplevel,v->title);
+        xdg_toplevel_set_app_id(v->toplevel,v->app_id);
+        if (h->decoration_manager) {
+            v->decoration=zxdg_decoration_manager_v1_get_toplevel_decoration(h->decoration_manager,v->toplevel);
+            zxdg_toplevel_decoration_v1_add_listener(v->decoration,&decoration_listener,v);
+            zxdg_toplevel_decoration_v1_set_mode(v->decoration,h->config.decoration==WF_DECORATION_NONE ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        } else {
+            fprintf(stderr,"XDG decoration protocol unavailable; using undecorated window\n");
+        }
+        if (id==0 && h->config.fullscreen) xdg_toplevel_set_fullscreen(v->toplevel,NULL);
+    }
+    wl_surface_commit(v->surface);
+    update_output(v);
+    return v;
+}
+
+static bool init_graphics(WfHost *h) {
+    WfWindowConfig config = {0};
+    WfView *v = start_view(h, 0, &config);
+    if (!v) return false;
+    while (!v->configured && !h->closed && !interrupted)
+        if (wl_display_dispatch(h->display) < 0) return false;
+    if (!v->configured || h->closed || interrupted) return false;
+    if (h->config.renderer != WF_RENDERER_OPENGL) {
+        h->vk = wf_vk_create(h->display, v->surface, h->config.swap_interval,
+            h->config.renderer == WF_RENDERER_VULKAN_IMPELLER, &v->vk);
+        if (!h->vk) return false;
+    } else {
+        h->egl = wf_egl_create(h->display, &h->config);
+        if (!h->egl) return false;
+        v->egl = wf_egl_window_create(h->egl, v->surface, v->pixel_w, v->pixel_h);
+        if (!v->egl) return false;
+    }
+    v->active = true;
     return true;
 }
-static bool clear_current(void *d) {
-    WfHost *h=d; return eglMakeCurrent(h->egl,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
+
+static bool create_store(const FlutterBackingStoreConfig *config, FlutterBackingStore *store, void *data) {
+    WfHost *h = data;
+    if (config->size.width <= 0 || config->size.height <= 0 ||
+        config->size.width > INT_MAX || config->size.height > INT_MAX) return false;
+    return h->vk ? wf_vk_create_store(h->vk, config, store) : wf_egl_create_store(h->egl, config, store);
 }
-static bool resource_current(void *d) {
-    WfHost *h=d; return eglMakeCurrent(h->egl,h->resource_surface,h->resource_surface,h->resource_context);
+
+static bool collect_store(const FlutterBackingStore *store, void *data) {
+    WfHost *h = data;
+    return h->vk ? wf_vk_collect_store(store) : wf_egl_collect_store(h->egl, store);
 }
-static uint32_t fbo(void *d) { (void)d; return 0; }
-static void *resolve(void *d,const char *name) { (void)d; return (void *)eglGetProcAddress(name); }
-static bool present(void *d) {
-    WfHost *h=d;
-    g_mutex_lock(&h->surface_lock);
-    if (h->presentation) {
-        struct wp_presentation_feedback *f=wp_presentation_feedback(h->presentation,h->surface);
-        wp_presentation_feedback_add_listener(f,&feedback_listener,h);
+
+static void request_presentation_feedback(void *data) {
+    WfView *v = data;
+    WfHost *h = v->host;
+    if (v != h->primary || !h->presentation) return;
+    struct wp_presentation_feedback *feedback = wp_presentation_feedback(h->presentation, v->surface);
+    if (feedback) wp_presentation_feedback_add_listener(feedback, &feedback_listener, h);
+}
+
+/* Completes a presentation and releases the surface lock held by its caller. */
+static bool finish_present(WfView *v, WfVkPresentResult result, bool has_content, gint64 start) {
+    WfHost *h = v->host;
+    gint64 elapsed = g_get_monotonic_time() - start;
+    if (result == WF_VK_PRESENTED && !v->presented && has_content) {
+        v->presented = true;
+        const char *renderer = h->config.renderer == WF_RENDERER_VULKAN_IMPELLER ? "Vulkan Impeller" :
+                               (h->vk ? "Vulkan" : "OpenGL");
+        fprintf(stderr, "Wayland view %" G_GINT64_FORMAT " first frame (%s)\n", (gint64)v->id, renderer);
     }
-    gint64 swap_start=g_get_monotonic_time();
-    bool ok=eglSwapBuffers(h->egl,h->render_surface);
-    gint64 swap_us=g_get_monotonic_time()-swap_start;
     if (h->config.trace_frames) {
-        gint64 now=g_get_monotonic_time();
-        if (!h->swap_report) h->swap_report=now;
-        h->swap_count++; h->swap_sum+=swap_us; h->swap_max=MAX(h->swap_max,swap_us);
-        if (now-h->swap_report>=G_USEC_PER_SEC || swap_us>=30000) {
-            fprintf(stderr,"WF_SWAP n=%u mean_us=%" G_GINT64_FORMAT " max_us=%" G_GINT64_FORMAT "\n",
-                h->swap_count,h->swap_sum/h->swap_count,h->swap_max);
+        gint64 now = g_get_monotonic_time();
+        if (!h->swap_report) h->swap_report = now;
+        h->swap_count++; h->swap_sum += elapsed; h->swap_max = MAX(h->swap_max, elapsed);
+        if (now-h->swap_report >= G_USEC_PER_SEC || elapsed >= 30000) {
+            fprintf(stderr, "WF_SWAP n=%u mean_us=%" G_GINT64_FORMAT " max_us=%" G_GINT64_FORMAT "\n",
+                h->swap_count, h->swap_sum/h->swap_count, h->swap_max);
             h->swap_report=now; h->swap_count=0; h->swap_sum=0; h->swap_max=0;
         }
     }
-    g_mutex_unlock(&h->surface_lock);
-    wake(h);
-    return ok;
-}
-static bool init_egl(WfHost *h) {
-    h->egl=eglGetDisplay((EGLNativeDisplayType)h->display);
-    if (h->egl==EGL_NO_DISPLAY || !eglInitialize(h->egl,NULL,NULL) || !eglBindAPI(EGL_OPENGL_ES_API))
-        return false;
-    EGLint attrs[]={EGL_SURFACE_TYPE,EGL_WINDOW_BIT|EGL_PBUFFER_BIT,
-        EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,
-        EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_STENCIL_SIZE,8,
-        EGL_SAMPLE_BUFFERS,0,EGL_SAMPLES,0,EGL_NONE};
-    EGLint ctx[]={EGL_CONTEXT_CLIENT_VERSION,2,EGL_NONE};
-    EGLint pb[]={EGL_WIDTH,1,EGL_HEIGHT,1,EGL_NONE};
-    EGLConfig config; EGLint n;
-    unsigned samples=h->config.enable_impeller ? h->config.msaa_samples : 0;
-    for (;;) {
-        attrs[sizeof(attrs)/sizeof(attrs[0])-4]=samples ? 1 : 0;
-        attrs[sizeof(attrs)/sizeof(attrs[0])-2]=samples;
-        if (eglChooseConfig(h->egl,attrs,&config,1,&n) && n) break;
-        if (!samples) return false;
-        samples=samples>2 ? samples/2 : 0;
+    if (result == WF_VK_FAILED) {
+        fprintf(stderr, "Unable to present Wayland view %" G_GINT64_FORMAT "\n", (gint64)v->id);
+        g_atomic_int_set(&h->render_failed, 1);
     }
-    EGLint actual=0;
-    eglGetConfigAttrib(h->egl,config,EGL_SAMPLES,&actual);
-    fprintf(stderr,"EGL samples=%d (requested %u)\n",actual,h->config.msaa_samples);
-    h->window=wl_egl_window_create(h->surface,h->pixel_w,h->pixel_h);
-    if (!h->window) return false;
-    h->render_surface=eglCreateWindowSurface(h->egl,config,(EGLNativeWindowType)h->window,NULL);
-    h->render_context=eglCreateContext(h->egl,config,EGL_NO_CONTEXT,ctx);
-    if (h->render_surface==EGL_NO_SURFACE || h->render_context==EGL_NO_CONTEXT) return false;
-    h->resource_context=eglCreateContext(h->egl,config,h->render_context,ctx);
-    h->resource_surface=eglCreatePbufferSurface(h->egl,config,pb);
-    return h->resource_context!=EGL_NO_CONTEXT && h->resource_surface!=EGL_NO_SURFACE;
+    g_mutex_unlock(&h->surface_lock);
+    if (result == WF_VK_RETRY && g_atomic_int_compare_and_exchange(&h->retry_scheduled, 0, 1)) {
+        Job *job = g_new0(Job, 1);
+        job->type = JOB_RETRY_FRAME;
+        job->deadline = FlutterEngineGetCurrentTime() + 10000000;
+        enqueue(h, job);
+    }
+    wake(h);
+    return result != WF_VK_FAILED;
+}
+
+static bool present_view(const FlutterPresentViewInfo *info) {
+    WfHost *h = info->user_data;
+    g_mutex_lock(&h->surface_lock);
+    WfView *v = find_view(h, info->view_id);
+    if (!v || !v->active || v->closing) {
+        g_mutex_unlock(&h->surface_lock);
+        return true;
+    }
+    for (size_t i = 0; i < info->layers_count; ++i) {
+        const FlutterLayer *layer = info->layers[i];
+        if (layer->type == kFlutterLayerContentTypeBackingStore &&
+            (layer->size.width != v->pixel_w || layer->size.height != v->pixel_h)) {
+            g_mutex_unlock(&h->surface_lock);
+            return true;
+        }
+    }
+    if (!h->vk) request_presentation_feedback(v);
+    gint64 start = g_get_monotonic_time();
+    WfVkPresentResult result = h->vk ? wf_vk_present(v->vk, v->pixel_w, v->pixel_h, info,
+        request_presentation_feedback, v) :
+        (wf_egl_present(v->egl, v->pixel_w, v->pixel_h, info) ? WF_VK_PRESENTED : WF_VK_FAILED);
+    return finish_present(v, result, info->layers_count != 0, start);
+}
+
+static FlutterVulkanImage acquire_impeller_image(void *data, const FlutterFrameInfo *frame) {
+    WfHost *h = data;
+    g_mutex_lock(&h->surface_lock);
+    FlutterVulkanImage image = wf_vk_acquire_image(h->primary->vk, frame->size);
+    g_mutex_unlock(&h->surface_lock);
+    if (!image.image) {
+        fputs("Unable to acquire a Vulkan image for Impeller\n", stderr);
+        g_atomic_int_set(&h->render_failed, 1);
+        wake(h);
+    }
+    return image;
+}
+
+static bool present_impeller_image(void *data, const FlutterVulkanImage *image) {
+    WfHost *h = data;
+    WfView *v = h->primary;
+    g_mutex_lock(&h->surface_lock);
+    gint64 start = g_get_monotonic_time();
+    WfVkPresentResult result = wf_vk_present_image(v->vk, v->pixel_w, v->pixel_h, image,
+        request_presentation_feedback, v);
+    return finish_present(v, result, true, start);
 }
 
 static gint compare_job(gconstpointer a,gconstpointer b,gpointer d) {
@@ -488,12 +657,145 @@ static void enqueue(WfHost *h,Job *j) {
     g_mutex_unlock(&h->jobs_lock);
     g_free(j); wake(h);
 }
+static void add_result(const FlutterAddViewResult *result) {
+    WfView *v = result->user_data;
+    Job *job = g_new0(Job, 1);
+    job->type = JOB_ADD_VIEW;
+    job->result.view = v;
+    job->result.success = result->added;
+    enqueue(v->host, job);
+}
+
+static void remove_result(const FlutterRemoveViewResult *result) {
+    WfView *v = result->user_data;
+    Job *job = g_new0(Job, 1);
+    job->type = JOB_REMOVE_VIEW;
+    job->result.view = v;
+    job->result.success = result->removed;
+    enqueue(v->host, job);
+}
+
+static WfView *open_window(WfHost *h, const WfWindowConfig *config) {
+    if (!h->engine || h->closed || !h->wm || h->config.renderer == WF_RENDERER_VULKAN_IMPELLER ||
+        config->width < 0 || config->height < 0 || h->last_view_id == INT64_MAX) return NULL;
+    return start_view(h, ++h->last_view_id, config);
+}
+
+bool wf_host_open_window(WfHost *h, const WfWindowConfig *config, FlutterViewId *id) {
+    if (!config) return false;
+    WfView *v = open_window(h, config);
+    if (!v) return false;
+    if (id) *id = v->id;
+    return true;
+}
+
+bool wf_host_close_window(WfHost *h, FlutterViewId id) {
+    WfView *v = id == 0 ? NULL : find_view(h, id);
+    if (!v || v->closing) return false;
+    wf_input_forget_surface(h->input, v->surface);
+    wf_platform_forget_surface(h->desktop, v->surface);
+    g_mutex_lock(&h->surface_lock);
+    v->closing = true;
+    g_mutex_unlock(&h->surface_lock);
+    wake(h);
+    return true;
+}
+
+static void respond_open(WfView *v, bool ok) {
+    if (!v->open_response) return;
+    wf_respond(v->host->engine, v->open_response, ok ? json_object_new_int64(v->id) : NULL);
+    v->open_response = NULL;
+}
+
+static bool register_view(WfView *v) {
+    WfHost *h = v->host;
+    if (h->vk) v->vk = wf_vk_window_create(h->vk, v->surface);
+    else v->egl = wf_egl_window_create(h->egl, v->surface, v->pixel_w, v->pixel_h);
+    if (!v->egl && !v->vk) return false;
+    FlutterWindowMetricsEvent m = view_metrics(v);
+    FlutterAddViewInfo add = {.struct_size = sizeof(add), .view_id = v->id,
+        .view_metrics = &m, .user_data = v, .add_view_callback = add_result};
+    v->adding = true;
+    return FlutterEngineAddView(h->engine, &add) == kSuccess;
+}
+
+static bool unregister_view(WfView *v) {
+    FlutterRemoveViewInfo remove = {.struct_size = sizeof(remove), .view_id = v->id,
+        .user_data = v, .remove_view_callback = remove_result};
+    v->removing = FlutterEngineRemoveView(v->host->engine, &remove) == kSuccess;
+    return v->removing;
+}
+
+static void reenable_view(WfView *v) {
+    WfHost *h = v->host;
+    fprintf(stderr, "Unable to remove Wayland view %" G_GINT64_FORMAT "\n", (gint64)v->id);
+    g_mutex_lock(&h->surface_lock);
+    v->closing = false;
+    g_mutex_unlock(&h->surface_lock);
+    metrics(v);
+    FlutterEngineScheduleFrame(h->engine);
+}
+
+static int update_views(WfHost *h) {
+    int delay = 1000;
+    for (guint i = 0; i < h->views->len;) {
+        WfView *v = g_ptr_array_index(h->views, i);
+        if (v->closing && !v->adding && !v->removing) {
+            if (!v->active) {
+                respond_open(v, false);
+                destroy_view(v);
+                continue;
+            }
+            if (!unregister_view(v)) reenable_view(v);
+        } else if (v->configured && !v->active && !v->closing && !v->adding) {
+            if (!register_view(v)) {
+                fprintf(stderr, "Unable to register Wayland view %" G_GINT64_FORMAT "\n", (gint64)v->id);
+                respond_open(v, false);
+                destroy_view(v);
+                continue;
+            }
+        }
+        if (!v->closing && v->xdg_resize_pending) {
+            int remaining = xdg_resize_delay(v);
+            if (!remaining) apply_xdg_resize(v);
+            else delay = MIN(delay, remaining);
+        }
+        i++;
+    }
+    return delay;
+}
+
+static void finish_view_job(const Job *job) {
+    WfView *v = job->result.view;
+    WfHost *h = v->host;
+    if (job->type == JOB_REMOVE_VIEW) {
+        v->removing = false;
+        if (job->result.success) destroy_view(v);
+        else reenable_view(v);
+        return;
+    }
+    v->adding = false;
+    if (!job->result.success) {
+        respond_open(v, false);
+        destroy_view(v);
+        return;
+    }
+    g_mutex_lock(&h->surface_lock);
+    v->active = true;
+    g_mutex_unlock(&h->surface_lock);
+    respond_open(v, !v->closing);
+    if (!v->closing) {
+        metrics(v);
+        FlutterEngineScheduleFrame(h->engine);
+    }
+}
+
 static bool here(void *d) { return g_thread_self()==((WfHost *)d)->platform; }
 static void post(FlutterTask task,uint64_t target,void *d) {
     Job *j=g_new0(Job,1); j->task=task; j->deadline=target; enqueue(d,j);
 }
 static void vsync(void *d,intptr_t baton) {
-    Job *j=g_new0(Job,1); j->vsync=true; j->baton=baton; enqueue(d,j);
+    Job *j=g_new0(Job,1); j->type=JOB_VSYNC; j->baton=baton; enqueue(d,j);
 }
 static int run_jobs(WfHost *h) {
     /* Bound a batch so Wayland events cannot starve during heavy Dart work. */
@@ -507,102 +809,160 @@ static int run_jobs(WfHost *h) {
         }
         g_queue_pop_head(&h->jobs);
         g_mutex_unlock(&h->jobs_lock);
-        if (j->vsync) {
+        if (j->type == JOB_VSYNC) {
             WfFrameWindow f=wf_clock_next(&h->clock,now,h->presentation_clock==CLOCK_MONOTONIC);
             FlutterEngineOnVsync(h->engine,j->baton,f.start_ns,f.target_ns);
-        } else FlutterEngineRunTask(h->engine,&j->task);
+        } else if (j->type == JOB_ENGINE) FlutterEngineRunTask(h->engine,&j->task);
+        else if (j->type == JOB_RETRY_FRAME) {
+            g_atomic_int_set(&h->retry_scheduled, 0);
+            FlutterEngineScheduleFrame(h->engine);
+        }
+        else finish_view_job(j);
         g_free(j);
     }
     return 0;
 }
+static bool window_message(WfHost *h, const FlutterPlatformMessage *message) {
+    struct json_object *call = wf_json_decode(message->message, message->message_size);
+    const char *method = wf_json_string(wf_json_get(call, "method"));
+    struct json_object *args = wf_json_get(call, "args");
+    const FlutterPlatformMessageResponseHandle *response = message->response_handle;
+    bool handled = true;
+    if (!g_strcmp0(method, "createWindow")) {
+        struct json_object *width = wf_json_get(args, "width"), *height = wf_json_get(args, "height");
+        struct json_object *title = wf_json_get(args, "title"), *app_id = wf_json_get(args, "appId");
+        if ((args && !json_object_is_type(args, json_type_object)) ||
+            (width && (!json_object_is_type(width, json_type_int) || json_object_get_int64(width) > INT_MAX)) ||
+            (height && (!json_object_is_type(height, json_type_int) || json_object_get_int64(height) > INT_MAX)) ||
+            (title && !wf_json_string(title)) || (app_id && !wf_json_string(app_id)) ||
+            json_object_get_int64(width) < 0 || json_object_get_int64(height) < 0) {
+            wf_bad_arguments(h->engine, response);
+        } else {
+            WfWindowConfig config = {.title = wf_json_string(title), .app_id = wf_json_string(app_id),
+                .width = json_object_get_int(width), .height = json_object_get_int(height)};
+            WfView *v = open_window(h, &config);
+            if (v) v->open_response = response;
+            else wf_respond(h->engine, response, NULL);
+        }
+    } else if (!g_strcmp0(method, "closeWindow")) {
+        if (!json_object_is_type(args, json_type_int)) wf_bad_arguments(h->engine, response);
+        else wf_respond(h->engine, response, json_object_new_boolean(
+            wf_host_close_window(h, json_object_get_int64(args))));
+    } else handled = false;
+    json_object_put(call);
+    return handled;
+}
+
 static void platform_message(const FlutterPlatformMessage *m,void *d) {
     WfHost *h=d;
     if (h->config.message && h->config.message(h,m,h->config.userdata)) return;
+    if (!strcmp(m->channel,"flutter/mousecursor") && wf_cursor_message(h->cursor,m)) return;
+    if (!strcmp(m->channel, "flutter_wayland/window") && window_message(h, m)) return;
+    if (wf_platform_message(h->desktop,m)) return;
     if (m->response_handle)
         FlutterEngineSendPlatformMessageResponse(h->engine,m->response_handle,NULL,0);
 }
 static bool init_engine(WfHost *h) {
-    FlutterRendererConfig renderer={.type=kOpenGL,.open_gl={
-        .struct_size=sizeof(FlutterOpenGLRendererConfig),.make_current=make_current,
-        .clear_current=clear_current,.present=present,.fbo_callback=fbo,
-        .make_resource_current=resource_current,.gl_proc_resolver=resolve}};
+    bool direct = h->config.renderer == WF_RENDERER_VULKAN_IMPELLER;
+    FlutterRendererConfig renderer = h->vk ? wf_vk_renderer(h->vk,
+        direct ? acquire_impeller_image : NULL, direct ? present_impeller_image : NULL) : wf_egl_renderer();
+    FlutterCompositor compositor = {.struct_size = sizeof(compositor), .user_data = h,
+        .create_backing_store_callback = create_store, .collect_backing_store_callback = collect_store,
+        .present_view_callback = present_view};
     FlutterTaskRunnerDescription task={.struct_size=sizeof(task),.user_data=h,
         .runs_task_on_current_thread_callback=here,.post_task_callback=post,.identifier=1};
     FlutterCustomTaskRunners runners={.struct_size=sizeof(runners),.platform_task_runner=&task};
     const char *flags[]={"flutter-wayland","--disable-vm-service",
-        h->config.enable_impeller ? "--enable-impeller" : "--disable-impeller"};
+        h->config.enable_impeller && (!h->vk || direct) ? "--enable-impeller" : "--disable-impeller"};
     FlutterProjectArgs args={.struct_size=sizeof(args),.assets_path=h->config.assets,
         .icu_data_path=h->config.icu_data,.command_line_argc=3,.command_line_argv=flags,
-        .custom_task_runners=&runners,.platform_message_callback=platform_message,
-        .vsync_callback=vsync,.shutdown_dart_vm_when_done=true};
+        .custom_task_runners=&runners,.platform_message_callback=platform_message,.compositor=direct ? NULL : &compositor,
+        .vsync_callback=vsync,.shutdown_dart_vm_when_done=true,
+        .custom_dart_entrypoint=h->config.entrypoint,.dart_entrypoint_argc=h->config.dart_argc,
+        .dart_entrypoint_argv=h->config.dart_argv};
     if (FlutterEngineRunsAOTCompiledDartCode()) {
-        if (!h->config.aot_library) { fprintf(stderr,"AOT engine requires --aot\n"); return false; }
         FlutterEngineAOTDataSource src={.type=kFlutterEngineAOTDataSourceTypeElfPath,
             .elf_path=h->config.aot_library};
         if (FlutterEngineCreateAOTData(&src,&h->aot)!=kSuccess) return false;
         args.aot_data=h->aot;
     }
-    if (FlutterEngineRun(FLUTTER_ENGINE_VERSION,&renderer,&args,h,&h->engine)!=kSuccess) return false;
-    metrics(h);
+    if (FlutterEngineInitialize(FLUTTER_ENGINE_VERSION,&renderer,&args,h,&h->engine)!=kSuccess) return false;
+    if (FlutterEngineRunInitialized(h->engine)!=kSuccess) return false;
+    wf_platform_start(h->desktop,h->engine);
+    wf_input_set_target(h->input, h->primary->surface, h->engine, h->primary->scale, 0);
+    metrics(h->primary);
+    for (const char *const *title = h->config.window_titles; title && *title; ++title) {
+        WfWindowConfig window = {.title = *title};
+        if (!wf_host_open_window(h, &window, NULL)) return false;
+    }
     return true;
 }
 
-static int event_loop(WfHost *h) {
+static int event_loop(WfHost *h, GMainContext *context, GArray *poll_fds) {
     int fd=wl_display_get_fd(h->display);
     uint64_t end=h->config.duration_ms ? FlutterEngineGetCurrentTime()+
         (uint64_t)h->config.duration_ms*1000000 : 0;
     while (!h->closed && !interrupted) {
+        if (g_atomic_int_get(&h->render_failed)) return 1;
         if (wl_display_dispatch_pending(h->display)<0) return 1;
-        if (h->xdg_resize_pending && xdg_resize_delay(h)==0) apply_xdg_resize(h);
-        int wait=run_jobs(h);
-        wait=MIN(wait,xdg_resize_delay(h));
+        int wait = run_jobs(h);
+        int view_wait = update_views(h);
+        wait = MIN(wait, view_wait);
         if (h->closed || interrupted) break;
         if (end) {
             uint64_t now=FlutterEngineGetCurrentTime();
             if (now>=end) break;
             wait=MIN(wait,(int)MIN((end-now+999999)/1000000,1000u));
         }
+        gint priority, context_wait, context_fds;
+        if (g_main_context_prepare(context,&priority)) wait=0;
+        do {
+            context_fds=g_main_context_query(context,priority,&context_wait,
+                &g_array_index(poll_fds,GPollFD,2),poll_fds->len-2);
+            if ((guint)context_fds<=poll_fds->len-2) break;
+            g_array_set_size(poll_fds,context_fds+2);
+        } while (true);
+        if (context_wait>=0) wait=MIN(wait,context_wait);
         if (wl_display_prepare_read(h->display)!=0) continue;
         int flushed=wl_display_flush(h->display);
         if (flushed<0 && errno!=EAGAIN) { wl_display_cancel_read(h->display); return 1; }
-        struct pollfd fds[]={{.fd=fd,.events=POLLIN|(flushed<0?POLLOUT:0)},
-                            {.fd=h->wake_fd,.events=POLLIN}};
-        int n=poll(fds,2,wait);
+        GPollFD *fds=(GPollFD *)poll_fds->data;
+        fds[0]=(GPollFD){.fd=fd,.events=POLLIN|(flushed<0?POLLOUT:0)};
+        fds[1]=(GPollFD){.fd=h->wake_fd,.events=POLLIN};
+        int n=g_poll(fds,context_fds+2,wait);
         if (n>0 && (fds[0].revents&POLLIN)) {
             if (wl_display_read_events(h->display)<0) return 1;
         } else wl_display_cancel_read(h->display);
         if (n<0 && errno!=EINTR) return 1;
+        if (n<0) continue;
         if (fds[0].revents&(POLLERR|POLLHUP|POLLNVAL)) return 1;
         if (fds[1].revents&POLLIN) {
             uint64_t count;
             while (read(h->wake_fd,&count,sizeof(count))<0 && errno==EINTR) {}
         }
+        if (wl_display_dispatch_pending(h->display)<0) return 1;
+        if (!h->closed && g_main_context_check(context,priority,fds+2,context_fds))
+            g_main_context_dispatch(context);
     }
     return 0;
 }
 
 static void destroy(WfHost *h) {
     g_mutex_lock(&h->jobs_lock); h->stopping=true; g_mutex_unlock(&h->jobs_lock);
-    if (h->input) wf_input_free(h->input);
+    wf_platform_shutdown(h->desktop);
+    for (guint i = 0; i < h->views->len; ++i) respond_open(g_ptr_array_index(h->views, i), false);
     if (h->engine) FlutterEngineShutdown(h->engine);
+    h->engine = NULL;
+    wf_input_set_target(h->input, NULL, NULL, 1, 0);
+    while (h->views->len) destroy_view(g_ptr_array_index(h->views, h->views->len - 1));
+    g_ptr_array_free(h->views, TRUE);
+    wf_egl_destroy(h->egl);
+    wf_vk_destroy(h->vk);
+    wf_platform_free(h->desktop);
+    wf_cursor_free(h->cursor);
+    wf_input_free(h->input);
     if (h->aot) FlutterEngineCollectAOTData(h->aot);
     g_queue_clear_full(&h->jobs,g_free);
-    if (h->egl!=EGL_NO_DISPLAY) {
-        eglMakeCurrent(h->egl,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
-        if (h->resource_surface!=EGL_NO_SURFACE) eglDestroySurface(h->egl,h->resource_surface);
-        if (h->render_surface!=EGL_NO_SURFACE) eglDestroySurface(h->egl,h->render_surface);
-        if (h->resource_context!=EGL_NO_CONTEXT) eglDestroyContext(h->egl,h->resource_context);
-        if (h->render_context!=EGL_NO_CONTEXT) eglDestroyContext(h->egl,h->render_context);
-        eglTerminate(h->egl);
-    }
-    if (h->window) wl_egl_window_destroy(h->window);
-    if (h->fractional) wp_fractional_scale_v1_destroy(h->fractional);
-    if (h->viewport) wp_viewport_destroy(h->viewport);
-    if (h->decoration) zxdg_toplevel_decoration_v1_destroy(h->decoration);
-    if (h->toplevel) xdg_toplevel_destroy(h->toplevel);
-    if (h->xdg) xdg_surface_destroy(h->xdg);
-    if (h->layer_surface) zwlr_layer_surface_v1_destroy(h->layer_surface);
-    if (h->surface) wl_surface_destroy(h->surface);
     if (h->fractional_manager) wp_fractional_scale_manager_v1_destroy(h->fractional_manager);
     if (h->viewporter) wp_viewporter_destroy(h->viewporter);
     if (h->presentation) wp_presentation_destroy(h->presentation);
@@ -621,12 +981,29 @@ static void destroy(WfHost *h) {
 }
 int wf_host_run(const WfHostConfig *c) {
     if (!c || !c->assets || !c->icu_data || c->width<0 || c->height<0 ||
-        !isfinite(c->scale) || c->scale<0 || c->scale>8) return 2;
+        !isfinite(c->scale) || c->scale<0 || c->scale>8 ||
+        c->dart_argc<0 || (c->dart_argc && !c->dart_argv) ||
+        (c->renderer != WF_RENDERER_OPENGL && c->renderer != WF_RENDERER_VULKAN &&
+         c->renderer != WF_RENDERER_VULKAN_IMPELLER)) return 2;
+    if (c->renderer == WF_RENDERER_VULKAN_IMPELLER &&
+        ((!c->enable_impeller) || (c->window_titles && *c->window_titles))) {
+        fputs("vulkan-impeller requires Impeller and a single window (--window is unavailable)\n", stderr);
+        return 2;
+    }
+    if (FlutterEngineRunsAOTCompiledDartCode() != (c->aot_library != NULL)) {
+        fputs(c->aot_library ? "An AOT application requires an AOT Flutter engine\n" :
+            "The AOT Flutter engine requires --aot or a bundle containing lib/libapp.so\n",stderr);
+        return 2;
+    }
     WfHost h={.config=*c,.platform=g_thread_self(),.presentation_clock=(clockid_t)-1,
-        .logical_w=c->width?c->width:960,.logical_h=c->height?c->height:540,
-        .integer_scale=1,.wake_fd=-1};
+        .wake_fd=-1};
     g_mutex_init(&h.jobs_lock); g_mutex_init(&h.surface_lock); g_queue_init(&h.jobs);
-    h.outputs=g_ptr_array_new(); h.input=wf_input_new();
+    h.outputs=g_ptr_array_new(); h.views=g_ptr_array_new(); h.input=wf_input_new();
+    h.cursor=wf_cursor_new(&h);
+    h.desktop=wf_platform_new(&h);
+    wf_input_set_seat_handlers(h.input,wf_platform_seat,wf_platform_serial,h.desktop);
+    wf_input_set_pointer_handler(h.input, cursor_target, &h);
+    wf_input_set_resolver(h.input, input_view, &h);
     h.wake_fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
     struct sigaction sa={.sa_handler=signal_handler},old_int,old_term;
     sigemptyset(&sa.sa_mask); interrupted=0;
@@ -634,13 +1011,19 @@ int wf_host_run(const WfHostConfig *c) {
     int rc=1;
     if (h.wake_fd<0) perror("eventfd");
     else if (!init_wayland(&h)) fprintf(stderr,"Wayland initialization failed\n");
-    else if (!init_egl(&h)) fprintf(stderr,"EGL initialization failed: 0x%x\n",eglGetError());
+    else if (!init_graphics(&h)) fprintf(stderr,"Renderer initialization failed\n");
     else if (!init_engine(&h)) fprintf(stderr,"Flutter initialization failed\n");
     else {
         fprintf(stderr,"Wayland %s: logical %dx%d, buffer %dx%d, scale %.3f, refresh %.3f Hz\n",
-            c->role==WF_LAYER?"layer":"xdg",h.logical_w,h.logical_h,h.pixel_w,h.pixel_h,
-            h.scale,h.refresh_mhz/1000.0);
-        rc=event_loop(&h);
+            c->role==WF_LAYER?"layer":"xdg",h.primary->logical_w,h.primary->logical_h,h.primary->pixel_w,h.primary->pixel_h,
+            h.primary->scale,h.primary->refresh_mhz/1000.0);
+        GMainContext *context=wf_platform_context(h.desktop);
+        GArray *poll_fds=g_array_sized_new(FALSE,FALSE,sizeof(GPollFD),8);
+        g_array_set_size(poll_fds,8);
+        g_main_context_acquire(context);
+        rc=event_loop(&h,context,poll_fds);
+        g_main_context_release(context);
+        g_array_unref(poll_fds);
     }
     destroy(&h);
     sigaction(SIGINT,&old_int,NULL); sigaction(SIGTERM,&old_term,NULL);

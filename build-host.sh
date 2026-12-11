@@ -19,14 +19,18 @@ generate presentation-time "$protocols/stable/presentation-time/presentation-tim
 generate viewporter "$protocols/stable/viewporter/viewporter.xml"
 generate fractional-scale-v1 "$protocols/staging/fractional-scale/fractional-scale-v1.xml"
 generate wlr-layer-shell protocols/wlr-layer-shell.xml
-cc_flags=$(pkg-config --cflags egl glesv2 wayland-egl wayland-client glib-2.0)
-libs=$(pkg-config --libs egl glesv2 wayland-egl wayland-client glib-2.0)
-for p in xdg-shell xdg-decoration presentation-time viewporter fractional-scale-v1 wlr-layer-shell; do
+generate text-input-v3 "$protocols/unstable/text-input/text-input-unstable-v3.xml"
+generate cursor-shape-v1 "$protocols/staging/cursor-shape/cursor-shape-v1.xml"
+cc_flags=$(pkg-config --cflags egl glesv2 wayland-egl wayland-client wayland-cursor glib-2.0 xkbcommon json-c vulkan)
+cc_flags="$cc_flags ${CPPFLAGS:-} ${CFLAGS:-}"
+libs=$(pkg-config --libs egl glesv2 wayland-egl wayland-client wayland-cursor glib-2.0 xkbcommon json-c vulkan)
+for p in xdg-shell xdg-decoration presentation-time viewporter fractional-scale-v1 wlr-layer-shell text-input-v3 cursor-shape-v1; do
     ${CC:-cc} -O2 -fPIC -Wall -Wextra $cc_flags -Ibuild -c "build/$p.c" -o "build/$p.o"
 done
-${CC:-cc} -O2 -fPIC -Wall -Wextra $cc_flags -I"$include" -Ibuild -c wayland_flutter_host.c -o build/host.o
-ar rcs build/libwayland_flutter_host.a build/host.o build/xdg-shell.o build/xdg-decoration.o build/presentation-time.o \
-    build/viewporter.o build/fractional-scale-v1.o build/wlr-layer-shell.o
-${CC:-cc} -O2 -Wall -Wextra $cc_flags -I"$include" main.c -o build/flutter-wayland \
+for component in host platform text clipboard cursor egl vulkan; do
+    ${CC:-cc} -O2 -fPIC -Wall -Wextra $cc_flags -I"$include" -Ibuild -c "wayland_flutter_$component.c" -o "build/$component.o"
+done
+ar rcs build/libwayland_flutter_host.a build/{host,platform,text,clipboard,cursor,egl,vulkan,xdg-shell,xdg-decoration,presentation-time,viewporter,fractional-scale-v1,wlr-layer-shell,text-input-v3,cursor-shape-v1}.o
+${CC:-cc} -O2 -Wall -Wextra $cc_flags -I"$include" -Ibuild main.c -o build/flutter-wayland \
     build/libwayland_flutter_host.a build/libwayland_flutter_input.a \
-    "$engine" $libs -lm -Wl,-rpath,"$(dirname "$engine")"
+    "$engine" $libs -lm ${LDFLAGS:-} -Wl,-rpath,"$(dirname "$engine")"

@@ -7,6 +7,15 @@ FlutterEngineResult FlutterEngineSendPointerEvent(FlutterEngine e,const FlutterP
  assert(e==(FlutterEngine)(uintptr_t)3&&n==1&&count<128);
  events[count++]=*v;return kSuccess;
 }
+static bool route(void *data,struct wl_surface *surface,double *scale,FlutterViewId *view){
+ struct wl_surface **surfaces=data;
+ for(int i=0;i<2;i++)if(surface==surfaces[i]){
+  *scale=i?1.5:2.75;
+  *view=7+i;
+  return true;
+ }
+ return false;
+}
 int main(void){
  WfInput *h=wf_input_new();
  struct wl_surface *surf=(void*)(uintptr_t)2;
@@ -61,5 +70,19 @@ int main(void){
  assert(events[count-2].phase==kUp&&events[count-1].phase==kRemove);
  touch_cancel(h,NULL);
  assert(events[count-2].phase==kCancel&&events[count-1].phase==kRemove);
+ struct wl_surface *surfaces[]={surf,(void*)(uintptr_t)5};
+ struct wl_surface *other=surfaces[1];
+ wf_input_set_resolver(h,route,surfaces);
+ count=0;
+ pointer_enter(h,NULL,0,other,wl_fixed_from_int(8),wl_fixed_from_int(4));
+ touch_down(h,NULL,0,0,surf,51,wl_fixed_from_int(4),wl_fixed_from_int(5));
+ touch_down(h,NULL,0,0,other,52,wl_fixed_from_int(6),wl_fixed_from_int(7));
+ assert(count==6&&events[1].view_id==8&&events[1].x==12&&events[3].view_id==7&&events[5].view_id==8);
+ wf_input_forget_surface(h,other);
+ assert(count==9&&events[6].phase==kRemove&&events[6].view_id==8);
+ assert(events[7].phase==kCancel&&events[8].phase==kRemove&&events[8].view_id==8);
+ touch_move(h,NULL,0,51,wl_fixed_from_int(12),wl_fixed_from_int(13));
+ assert(events[count-1].phase==kMove&&events[count-1].view_id==7&&events[count-1].x==33);
+ touch_cancel(h,NULL);
  wf_input_free(h);
 }

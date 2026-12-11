@@ -1,8 +1,20 @@
 #!/bin/bash
 set -eu
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 EMBEDDER_HEADER_DIR" >&2
+    exit 2
+fi
 include=$(realpath "$1")
 cd "$(dirname "$0")"
 mkdir -p build
+if [ -f "$include/embedder.h" ]; then
+    rm -f build/embedder.h
+elif [ -f "$include/flutter_embedder.h" ]; then
+    printf '%s\n' '#include "flutter_embedder.h"' > build/embedder.h
+else
+    echo "No embedder.h or flutter_embedder.h in $include" >&2
+    exit 2
+fi
 protocol_dir=$(pkg-config --variable=pkgdatadir wayland-protocols)
 xml="$protocol_dir/stable/tablet/tablet-v2.xml"
 if [ ! -f "$xml" ]; then xml="$protocol_dir/unstable/tablet/tablet-unstable-v2.xml"; fi
@@ -17,4 +29,4 @@ build/clock-test
 echo "clock-test: 120 Hz cadence, lead, duplicate target and clock-domain checks passed"
 cc -O2 -Wall -Wextra $(pkg-config --cflags wayland-client glib-2.0) -I"$include" -Ibuild input-test.c build/tablet.o $(pkg-config --libs wayland-client glib-2.0) -o build/input-test
 build/input-test
-echo "input-test: stylus hover, press, move, release, exit, surface routing, 275%, view ID, multi-button mouse, scrolling and multitouch passed"
+echo "input-test: stylus, multi-button mouse, scroll, multitouch and multi-view input routing passed"

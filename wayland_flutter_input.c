@@ -8,50 +8,77 @@
 struct WfInput {
  FlutterEngine engine;
  FlutterViewId view_id;
- struct wl_surface *surf;
+ struct wl_surface *surf,*pointer_surface;
  struct wl_pointer *point;
  struct wl_touch *touch;
  struct wl_seat *pen_wl_seat;
+ uint32_t seat_name,seat_capabilities,tablet_name;
  struct zwp_tablet_manager_v2 *tablet_manager;
  struct zwp_tablet_seat_v2 *tablet_seat;
  double pixel_ratio,px,py;
  int64_t pointer_buttons;
  bool pointer_inside;
  int next_pen_id;
- struct {bool active;int32_t id;double x,y;} fingers[16];
+ struct {bool active;int32_t id;double x,y;struct wl_surface *surface;} fingers[16];
  GPtrArray *tools,*tablets;
  WfInputTrace trace;
  void *trace_data;
+ WfInputSeat seat_handler;
+ WfInputSerial serial_handler;
+ void *seat_data;
+ WfInputPointer pointer_handler;
+ void *pointer_data;
+ WfInputResolve resolve;
+ void *resolve_data;
 };
 static void wf_trace(WfInput *in,const char *event){
  if(in->trace)in->trace(in->trace_data,event);
 }
-void wf_input_emit(WfInput *in,FlutterPointerPhase phase, FlutterPointerDeviceKind kind,
-                        int device,double x,double y,int64_t buttons){
- if(!in->engine)return;
+static bool input_target(WfInput *in,struct wl_surface *surface,double *scale,FlutterViewId *view){
+ if(in->resolve)return surface&&in->resolve(in->resolve_data,surface,scale,view);
+ if(surface!=in->surf)return false;
+ *scale=in->pixel_ratio;*view=in->view_id;
+ return true;
+}
+static void emit_to(WfInput *in,struct wl_surface *surface,FlutterPointerPhase phase,
+                    FlutterPointerDeviceKind kind,int device,double x,double y,int64_t buttons){
+ double scale;FlutterViewId view;
+ if(!in->engine||!input_target(in,surface,&scale,&view))return;
  FlutterPointerEvent event={.struct_size=sizeof(event),.phase=phase,
-  .timestamp=FlutterEngineGetCurrentTime()/1000,.x=x*in->pixel_ratio,.y=y*in->pixel_ratio,
-  .device=device,.device_kind=kind,.buttons=buttons,.view_id=in->view_id};
+  .timestamp=FlutterEngineGetCurrentTime()/1000,.x=x*scale,.y=y*scale,
+  .device=device,.device_kind=kind,.buttons=buttons,.view_id=view};
  FlutterEngineSendPointerEvent(in->engine,&event,1);
 }
-static void mouse(WfInput *in,FlutterPointerPhase phase){wf_input_emit(in,phase,kFlutterPointerDeviceKindMouse,1,in->px,in->py,in->pointer_buttons);}
+void wf_input_emit(WfInput *in,FlutterPointerPhase phase,FlutterPointerDeviceKind kind,
+                   int device,double x,double y,int64_t buttons){
+ emit_to(in,in->surf,phase,kind,device,x,y,buttons);
+}
+static void mouse(WfInput *in,FlutterPointerPhase phase){
+ emit_to(in,in->pointer_surface,phase,kFlutterPointerDeviceKindMouse,1,in->px,in->py,in->pointer_buttons);
+}
 static void pointer_enter(void*d,struct wl_pointer*p,uint32_t s,struct wl_surface*surface,wl_fixed_t x,wl_fixed_t y){
- WfInput *in=d;(void)p;(void)s;
- if(surface!=in->surf)return;
+ WfInput *in=d;
+ double scale;FlutterViewId view;
+ if(!input_target(in,surface,&scale,&view))return;
+ in->pointer_surface=surface;
+ if(in->pointer_handler)in->pointer_handler(in->pointer_data,p,s,true);
  in->px=wl_fixed_to_double(x);in->py=wl_fixed_to_double(y);in->pointer_inside=true;mouse(in,kAdd);mouse(in,kHover);
 }
 static void pointer_leave(void*d,struct wl_pointer*p,uint32_t s,struct wl_surface*surface){
- WfInput *in=d;(void)p;(void)s;(void)surface;
+ WfInput *in=d;
+ if(surface&&surface!=in->pointer_surface)return;
+ if(in->pointer_inside&&in->pointer_handler)in->pointer_handler(in->pointer_data,p,s,false);
  if(in->pointer_inside){if(in->pointer_buttons){in->pointer_buttons=0;mouse(in,kCancel);}mouse(in,kRemove);}
- in->pointer_inside=false;
+ in->pointer_inside=false;in->pointer_surface=NULL;
 }
 static void pointer_move(void*d,struct wl_pointer*p,uint32_t t,wl_fixed_t x,wl_fixed_t y){
  WfInput *in=d;(void)p;(void)t;if(!in->pointer_inside)return;
  in->px=wl_fixed_to_double(x);in->py=wl_fixed_to_double(y);mouse(in,in->pointer_buttons?kMove:kHover);
 }
 static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t t,uint32_t b,uint32_t state){
- WfInput *in=d;(void)p;(void)serial;(void)t;
+ WfInput *in=d;(void)p;(void)t;
  if(!in->pointer_inside)return;
+ if(state==WL_POINTER_BUTTON_STATE_PRESSED&&in->serial_handler)in->serial_handler(in->seat_data,serial);
  int64_t bit;
  switch(b){
   case BTN_LEFT: bit=kFlutterPointerButtonMousePrimary;break;
@@ -70,10 +97,12 @@ static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t t
 static void pointer_axis(void*d,struct wl_pointer*p,uint32_t t,uint32_t axis,wl_fixed_t v){
  WfInput *in=d;(void)p;(void)t;
  if(!in->engine||!in->pointer_inside)return;
- double val=wl_fixed_to_double(v)*in->pixel_ratio;
+ double scale;FlutterViewId view;
+ if(!input_target(in,in->pointer_surface,&scale,&view))return;
+ double val=wl_fixed_to_double(v)*scale;
  FlutterPointerEvent e={.struct_size=sizeof(e),.phase=in->pointer_buttons?kMove:kHover,.timestamp=FlutterEngineGetCurrentTime()/1000,
-   .x=in->px*in->pixel_ratio,.y=in->py*in->pixel_ratio,.device=1,.device_kind=kFlutterPointerDeviceKindMouse,
-   .view_id=in->view_id,.buttons=in->pointer_buttons,.signal_kind=kFlutterPointerSignalKindScroll,
+   .x=in->px*scale,.y=in->py*scale,.device=1,.device_kind=kFlutterPointerDeviceKindMouse,
+   .view_id=view,.buttons=in->pointer_buttons,.signal_kind=kFlutterPointerSignalKindScroll,
    .scroll_delta_x=axis==WL_POINTER_AXIS_HORIZONTAL_SCROLL?val:0,
    .scroll_delta_y=axis==WL_POINTER_AXIS_VERTICAL_SCROLL?val:0};
  FlutterEngineSendPointerEvent(in->engine,&e,1);
@@ -81,13 +110,15 @@ static void pointer_axis(void*d,struct wl_pointer*p,uint32_t t,uint32_t axis,wl_
 static const struct wl_pointer_listener pl={.enter=pointer_enter,.leave=pointer_leave,
  .motion=pointer_move,.button=pointer_button,.axis=pointer_axis};
 static void finger(WfInput *in,int i,FlutterPointerPhase phase){
- wf_input_emit(in,phase,kFlutterPointerDeviceKindTouch,100+i,in->fingers[i].x,in->fingers[i].y,0);
+ emit_to(in,in->fingers[i].surface,phase,kFlutterPointerDeviceKindTouch,100+i,in->fingers[i].x,in->fingers[i].y,0);
 }
 static void touch_down(void*d,struct wl_touch*p,uint32_t serial,uint32_t t,struct wl_surface*surface,int32_t id,wl_fixed_t x,wl_fixed_t y){
- WfInput *in=d;(void)p;(void)serial;(void)t;
- if(!in->engine||surface!=in->surf)return;
+ WfInput *in=d;(void)p;(void)t;
+ double scale;FlutterViewId view;
+ if(!in->engine||!input_target(in,surface,&scale,&view))return;
+ if(in->serial_handler)in->serial_handler(in->seat_data,serial);
  for(int i=0;i<16;i++)if(!in->fingers[i].active){
-  in->fingers[i].active=true;in->fingers[i].id=id;in->fingers[i].x=wl_fixed_to_double(x);in->fingers[i].y=wl_fixed_to_double(y);
+  in->fingers[i].active=true;in->fingers[i].id=id;in->fingers[i].surface=surface;in->fingers[i].x=wl_fixed_to_double(x);in->fingers[i].y=wl_fixed_to_double(y);
   finger(in,i,kAdd);finger(in,i,kDown);break;
  }
 }
@@ -105,27 +136,39 @@ static void touch_cancel(void*d,struct wl_touch*p){WfInput *in=d;(void)p;for(int
   finger(in,i,kCancel);finger(in,i,kRemove);in->fingers[i].active=false;
 }}
 static const struct wl_touch_listener tl={.down=touch_down,.up=touch_up,.motion=touch_move,.frame=touch_frame,.cancel=touch_cancel};
+static void release_pointer(struct wl_pointer *pointer){
+ if(wl_pointer_get_version(pointer)>=WL_POINTER_RELEASE_SINCE_VERSION)wl_pointer_release(pointer);
+ else wl_pointer_destroy(pointer);
+}
+static void release_touch(struct wl_touch *touch){
+ if(wl_touch_get_version(touch)>=WL_TOUCH_RELEASE_SINCE_VERSION)wl_touch_release(touch);
+ else wl_touch_destroy(touch);
+}
 static void seat_caps(void*d,struct wl_seat*s,uint32_t caps){
  WfInput *in=d;
+ in->seat_capabilities=caps;
  if((caps&WL_SEAT_CAPABILITY_POINTER)&&!in->point){in->point=wl_seat_get_pointer(s);wl_pointer_add_listener(in->point,&pl,in);}
  if((caps&WL_SEAT_CAPABILITY_TOUCH)&&!in->touch){in->touch=wl_seat_get_touch(s);wl_touch_add_listener(in->touch,&tl,in);}
- if(!(caps&WL_SEAT_CAPABILITY_POINTER)&&in->point){pointer_leave(in,in->point,0,in->surf);wl_pointer_destroy(in->point);in->point=NULL;}
- if(!(caps&WL_SEAT_CAPABILITY_TOUCH)&&in->touch){touch_cancel(in,in->touch);wl_touch_destroy(in->touch);in->touch=NULL;}
+ if(!(caps&WL_SEAT_CAPABILITY_POINTER)&&in->point){pointer_leave(in,in->point,0,NULL);release_pointer(in->point);in->point=NULL;}
+ if(!(caps&WL_SEAT_CAPABILITY_TOUCH)&&in->touch){touch_cancel(in,in->touch);release_touch(in->touch);in->touch=NULL;}
+ if(in->seat_handler)in->seat_handler(in->seat_data,s,caps);
 }
-static const struct wl_seat_listener slist={.capabilities=seat_caps};
+static void seat_name(void*d,struct wl_seat*s,const char *name){(void)d;(void)s;(void)name;}
+static const struct wl_seat_listener slist={.capabilities=seat_caps,.name=seat_name};
 typedef struct {
- WfInput *owner; int id; double x,y,pressure;
+ WfInput *owner; struct wl_surface *surface; int id; double x,y,pressure;
  bool focused, added, down, moved, press, release, leave, pressure_changed;
  FlutterPointerDeviceKind kind;
 } Pen;
 static void pen_input(Pen *p,FlutterPointerPhase phase){
  WfInput *in=p->owner;
- if(!in->engine)return;
+ double scale;FlutterViewId view;
+ if(!in->engine||!input_target(in,p->surface,&scale,&view))return;
  FlutterPointerEvent event={.struct_size=sizeof(event),.phase=phase,
   .timestamp=FlutterEngineGetCurrentTime()/1000,
-  .x=p->x*in->pixel_ratio,.y=p->y*in->pixel_ratio,.device=p->id,
+  .x=p->x*scale,.y=p->y*scale,.device=p->id,
   .device_kind=p->kind,.buttons=p->down?kFlutterPointerButtonStylusContact:0,
-  .view_id=in->view_id,.pressure=p->down?p->pressure:0.0,
+  .view_id=view,.pressure=p->down?p->pressure:0.0,
   .pressure_min=0.0,.pressure_max=1.0};
  FlutterEngineSendPointerEvent(in->engine,&event,1);
 }
@@ -135,14 +178,16 @@ static void pen_reset(Pen *p){
   pen_input(p,kRemove);
  }
  p->added=p->focused=p->down=p->moved=p->press=p->release=p->leave=p->pressure_changed=false;
-  p->pressure=0.0;
+  p->pressure=0.0;p->surface=NULL;
 }
 static void pen_type(void *d,struct zwp_tablet_tool_v2 *t,uint32_t a){
  (void)t;Pen *p=d;
  p->kind=a==ZWP_TABLET_TOOL_V2_TYPE_ERASER?kFlutterPointerDeviceKindInvertedStylus:kFlutterPointerDeviceKindStylus;
 }
 static void pen_in(void *d,struct zwp_tablet_tool_v2 *t,uint32_t serial,struct zwp_tablet_v2 *tab,struct wl_surface *s){
- (void)t;(void)serial;(void)tab;Pen *p=d;WfInput *in=p->owner;pen_reset(p);p->focused=s==in->surf;
+ (void)t;(void)serial;(void)tab;Pen *p=d;WfInput *in=p->owner;pen_reset(p);
+ double scale;FlutterViewId view;
+ p->surface=s;p->focused=input_target(in,s,&scale,&view);
 }
 static void pen_out(void *d,struct zwp_tablet_tool_v2 *t){(void)t;((Pen*)d)->leave=true;}
 static void pen_down(void *d,struct zwp_tablet_tool_v2 *t,uint32_t s){(void)t;(void)s;((Pen*)d)->press=true;}
@@ -228,38 +273,78 @@ WfInput *wf_input_new(void){
 void wf_input_set_trace(WfInput *in,WfInputTrace trace,void *userdata){
  in->trace=trace;in->trace_data=userdata;
 }
+void wf_input_set_seat_handlers(WfInput *in,WfInputSeat seat,WfInputSerial serial,void *userdata){
+ in->seat_handler=seat;in->serial_handler=serial;in->seat_data=userdata;
+ if(seat&&in->pen_wl_seat)seat(userdata,in->pen_wl_seat,in->seat_capabilities);
+}
+void wf_input_set_pointer_handler(WfInput *in,WfInputPointer pointer,void *userdata){
+ in->pointer_handler=pointer;in->pointer_data=userdata;
+}
 void wf_input_set_target(WfInput *in,struct wl_surface *s,FlutterEngine e,double scale,FlutterViewId view){
  in->surf=s;in->engine=e;in->pixel_ratio=isfinite(scale)&&scale>0?scale:1;in->view_id=view;
+}
+void wf_input_set_resolver(WfInput *in,WfInputResolve resolve,void *userdata){
+ in->resolve=resolve;in->resolve_data=userdata;
+}
+struct wl_surface *wf_input_pointer_surface(WfInput *in){return in->pointer_surface;}
+void wf_input_forget_surface(WfInput *in,struct wl_surface *surface){
+ if(in->pointer_surface==surface)pointer_leave(in,in->point,0,surface);
+ for(int i=0;i<16;i++)if(in->fingers[i].active&&in->fingers[i].surface==surface){
+  finger(in,i,kCancel);finger(in,i,kRemove);in->fingers[i].active=false;
+ }
+ for(guint i=0;i<in->tools->len;i++){
+  Pen *pen=zwp_tablet_tool_v2_get_user_data(g_ptr_array_index(in->tools,i));
+  if(pen->surface==surface)pen_reset(pen);
+ }
 }
 bool wf_input_bind_global(WfInput *in,struct wl_registry *r,uint32_t n,const char *name,uint32_t version){
  if(version==0)return false;
  if(!strcmp(name,wl_seat_interface.name)){
   if(!in->pen_wl_seat){
-   in->pen_wl_seat=wl_registry_bind(r,n,&wl_seat_interface,1);
+   in->seat_name=n;
+   in->pen_wl_seat=wl_registry_bind(r,n,&wl_seat_interface,MIN(version,4));
    wl_seat_add_listener(in->pen_wl_seat,&slist,in);tablet_attach(in);
   }
   return true;
  }
  if(!strcmp(name,zwp_tablet_manager_v2_interface.name)){
   if(!in->tablet_manager){
+   in->tablet_name=n;
    in->tablet_manager=wl_registry_bind(r,n,&zwp_tablet_manager_v2_interface,1);tablet_attach(in);
   }
   return true;
  }
  return false;
 }
-void wf_input_free(WfInput *in){
- if(!in)return;
+static void detach_tablet(WfInput *in){
  while(in->tools->len){
   struct zwp_tablet_tool_v2 *t=g_ptr_array_index(in->tools,in->tools->len-1);
   pen_rm(zwp_tablet_tool_v2_get_user_data(t),t);
  }
  while(in->tablets->len)tab_rm(in,g_ptr_array_index(in->tablets,in->tablets->len-1));
- g_ptr_array_free(in->tools,TRUE);g_ptr_array_free(in->tablets,TRUE);
  if(in->tablet_seat)zwp_tablet_seat_v2_destroy(in->tablet_seat);
+ in->tablet_seat=NULL;
+}
+void wf_input_remove_global(WfInput *in,uint32_t name){
+ if(in->pen_wl_seat&&name==in->seat_name){
+  seat_caps(in,NULL,0);
+  detach_tablet(in);
+  wl_seat_destroy(in->pen_wl_seat);
+  in->pen_wl_seat=NULL;
+ }
+ if(in->tablet_manager&&name==in->tablet_name){
+  detach_tablet(in);
+  zwp_tablet_manager_v2_destroy(in->tablet_manager);
+  in->tablet_manager=NULL;
+ }
+}
+void wf_input_free(WfInput *in){
+ if(!in)return;
+ detach_tablet(in);
+ g_ptr_array_free(in->tools,TRUE);g_ptr_array_free(in->tablets,TRUE);
  if(in->tablet_manager)zwp_tablet_manager_v2_destroy(in->tablet_manager);
- if(in->point)wl_pointer_destroy(in->point);
- if(in->touch)wl_touch_destroy(in->touch);
+ if(in->point)release_pointer(in->point);
+ if(in->touch)release_touch(in->touch);
  if(in->pen_wl_seat)wl_seat_destroy(in->pen_wl_seat);
  g_free(in);
 }
