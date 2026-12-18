@@ -85,7 +85,11 @@ typedef struct {
     JobType type;
     union {
         FlutterTask task;
-        intptr_t baton;
+        struct {
+            intptr_t baton;
+            uint64_t start_ns, target_ns;
+            bool scheduled;
+        } vsync;
         struct { FwView *view; bool success; } result;
     };
 } Job;
@@ -965,13 +969,24 @@ static bool present_view(const FlutterPresentViewInfo *info) {
         g_mutex_unlock(&h->surface_lock);
         return true;
     }
+    bool any_updated = !v->presented || v->pending_blur || info->layers_count == 0;
     for (size_t i = 0; i < info->layers_count; ++i) {
         const FlutterLayer *layer = info->layers[i];
-        if (layer->type == kFlutterLayerContentTypeBackingStore &&
-            (layer->size.width != v->pixel_w || layer->size.height != v->pixel_h)) {
-            g_mutex_unlock(&h->surface_lock);
-            return true;
+        if (layer->type == kFlutterLayerContentTypeBackingStore) {
+            if (layer->size.width != v->pixel_w || layer->size.height != v->pixel_h) {
+                g_mutex_unlock(&h->surface_lock);
+                return true;
+            }
+            if (!layer->backing_store || layer->backing_store->did_update) {
+                any_updated = true;
+            }
+        } else {
+            any_updated = true;
         }
+    }
+    if (!any_updated) {
+        g_mutex_unlock(&h->surface_lock);
+        return true;
     }
     if (!h->vk) request_presentation_feedback(v);
     gint64 start = g_get_monotonic_time();
@@ -1489,7 +1504,7 @@ static void post(FlutterTask task,uint64_t target,void *d) {
     Job *j=g_new0(Job,1); j->task=task; j->deadline=target; enqueue(d,j);
 }
 static void vsync(void *d,intptr_t baton) {
-    Job *j=g_new0(Job,1); j->type=JOB_VSYNC; j->baton=baton; enqueue(d,j);
+    Job *j=g_new0(Job,1); j->type=JOB_VSYNC; j->vsync.baton=baton; enqueue(d,j);
 }
 static int run_jobs(FwHost *h) {
     /* Bound a batch so Wayland events cannot starve during heavy Dart work. */
@@ -1504,8 +1519,18 @@ static int run_jobs(FwHost *h) {
         g_queue_pop_head(&h->jobs);
         g_mutex_unlock(&h->jobs_lock);
         if (j->type == JOB_VSYNC) {
-            FwFrameWindow f=fw_clock_next(&h->clock,now,h->presentation_clock==CLOCK_MONOTONIC);
-            FlutterEngineOnVsync(h->engine,j->baton,f.start_ns,f.target_ns);
+            if (!j->vsync.scheduled) {
+                FwFrameWindow f=fw_clock_next(&h->clock,now,h->presentation_clock==CLOCK_MONOTONIC);
+                j->vsync.start_ns=f.start_ns;
+                j->vsync.target_ns=f.target_ns;
+                j->vsync.scheduled=true;
+                if (f.start_ns > now + 200000ULL) {
+                    j->deadline=f.start_ns;
+                    enqueue(h,j);
+                    continue;
+                }
+            }
+            FlutterEngineOnVsync(h->engine,j->vsync.baton,j->vsync.start_ns,j->vsync.target_ns);
         } else if (j->type == JOB_ENGINE) FlutterEngineRunTask(h->engine,&j->task);
         else if (j->type == JOB_RETRY_FRAME) {
             g_atomic_int_set(&h->retry_scheduled, 0);

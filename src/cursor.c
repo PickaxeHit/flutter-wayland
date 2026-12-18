@@ -150,6 +150,9 @@ void fw_cursor_pointer(void *data, struct wl_pointer *pointer, uint32_t serial, 
     }
     cursor->pointer = entered ? pointer : NULL;
     cursor->serial = serial;
+    if (entered && !cursor->selected) {
+        cursor->selected = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+    }
     apply(cursor);
 }
 
