@@ -400,12 +400,19 @@ void fw_platform_forget_surface(FwPlatform *platform, struct wl_surface *surface
     fw_text_forget_surface(platform->text, surface);
 }
 
+void fw_platform_view_activated(FwPlatform *platform, struct wl_surface *surface) {
+    if (platform && platform->focused && platform->focused_surface == surface) {
+        lifecycle(platform);
+    }
+}
+
 static void keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t time,
                          uint32_t code, uint32_t state) {
     (void)keyboard; (void)time;
     FwPlatform *platform = data;
     if (!platform->focused || !platform->state || code > G_MAXUINT32 - 8) return;
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+        fw_host_set_serial(platform->host, serial);
         fw_platform_serial(platform, serial);
         key_press(platform, code, false, false);
         if (xkb_keymap_key_repeats(platform->keymap, code + 8)) start_repeat(platform, code);
@@ -628,7 +635,7 @@ FwPlatform *fw_platform_new(FwHost *host) {
     platform->host = host;
     platform->context = g_main_context_new();
     platform->text = fw_text_new(host);
-    platform->clipboard = fw_clipboard_new(platform->context);
+    platform->clipboard = fw_clipboard_new(host, platform->context);
     platform->keys = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     platform->responses = g_hash_table_new_full(g_direct_hash, g_direct_equal, response_free, NULL);
     platform->xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);

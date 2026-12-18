@@ -31,11 +31,13 @@ typedef struct {
 } Transfer;
 
 struct FwClipboard {
+    FwHost *host;
     GMainContext *context;
     struct wl_data_device_manager *manager;
     struct wl_seat *seat;
     struct wl_data_device *device;
     struct wl_data_source *source;
+    struct wl_surface *drag_surface;
     GHashTable *offers;
     Offer *selection, *drag;
     char *owned, *pending;
@@ -83,23 +85,50 @@ static void data_offer(void *data, struct wl_data_device *device, struct wl_data
     g_hash_table_insert(clipboard->offers, proxy, offer);
 }
 
+static void send_dnd_hover(FwClipboard *clipboard, wl_fixed_t x, wl_fixed_t y) {
+    if (!clipboard->host || !clipboard->drag_surface) return;
+    FlutterEngine engine = fw_host_engine(clipboard->host);
+    FlutterViewId view = 0;
+    if (!engine || !fw_host_view_from_surface(clipboard->host, clipboard->drag_surface, &view)) return;
+    struct json_object *args = json_object_new_object();
+    json_object_object_add(args, "viewId", json_object_new_int64(view));
+    json_object_object_add(args, "x", json_object_new_double(wl_fixed_to_double(x)));
+    json_object_object_add(args, "y", json_object_new_double(wl_fixed_to_double(y)));
+    fw_send_call(engine, "flutter_wayland/dnd", "hover", args);
+}
+
+static void send_dnd_leave(FwClipboard *clipboard) {
+    if (!clipboard->host) return;
+    FlutterEngine engine = fw_host_engine(clipboard->host);
+    if (!engine) return;
+    fw_send_call(engine, "flutter_wayland/dnd", "leave", NULL);
+}
+
 static void drag_enter(void *data, struct wl_data_device *device, uint32_t serial,
                        struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *proxy) {
-    (void)device; (void)surface; (void)x; (void)y;
+    (void)device;
     FwClipboard *clipboard = data;
     remove_offer(clipboard, &clipboard->drag);
     clipboard->drag = g_hash_table_lookup(clipboard->offers, proxy);
+    clipboard->drag_surface = surface;
     if (proxy) wl_data_offer_accept(proxy, serial, NULL);
+    send_dnd_hover(clipboard, x, y);
 }
 
 static void drag_leave(void *data, struct wl_data_device *device) {
     (void)device;
     FwClipboard *clipboard = data;
     remove_offer(clipboard, &clipboard->drag);
+    if (clipboard->drag_surface) {
+        clipboard->drag_surface = NULL;
+        send_dnd_leave(clipboard);
+    }
 }
 
 static void drag_motion(void *data, struct wl_data_device *device, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
-    (void)data; (void)device; (void)time; (void)x; (void)y;
+    (void)device; (void)time;
+    FwClipboard *clipboard = data;
+    send_dnd_hover(clipboard, x, y);
 }
 
 static void selection(void *data, struct wl_data_device *device, struct wl_data_offer *proxy) {
@@ -257,8 +286,9 @@ static void select_owned(FwClipboard *clipboard) {
     clipboard->owned = g_steal_pointer(&clipboard->pending);
 }
 
-FwClipboard *fw_clipboard_new(GMainContext *context) {
+FwClipboard *fw_clipboard_new(FwHost *host, GMainContext *context) {
     FwClipboard *clipboard = g_new0(FwClipboard, 1);
+    clipboard->host = host;
     clipboard->context = context;
     clipboard->offers = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, offer_free);
     clipboard->transfers = g_ptr_array_new_with_free_func(transfer_free);

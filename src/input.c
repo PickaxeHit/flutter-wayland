@@ -8,7 +8,7 @@
 struct FwInput {
  FlutterEngine engine;
  FlutterViewId view_id;
- struct wl_surface *surf,*pointer_surface;
+ struct wl_surface *surf,*pointer_surface,*unmatched_pointer_surface;
  struct wl_pointer *point;
  struct wl_touch *touch;
  struct wl_seat *pen_wl_seat;
@@ -30,6 +30,8 @@ struct FwInput {
  void *pointer_data;
  FwInputResolve resolve;
  void *resolve_data;
+ FwInputSurfaceTap unmatched_tap;
+ void *unmatched_tap_data;
 };
 static void fw_trace(FwInput *in,const char *event){
  if(in->trace)in->trace(in->trace_data,event);
@@ -59,13 +61,15 @@ static void mouse(FwInput *in,FlutterPointerPhase phase){
 static void pointer_enter(void*d,struct wl_pointer*p,uint32_t s,struct wl_surface*surface,wl_fixed_t x,wl_fixed_t y){
  FwInput *in=d;
  double scale;FlutterViewId view;
- if(!input_target(in,surface,&scale,&view))return;
+ if(!input_target(in,surface,&scale,&view)){in->unmatched_pointer_surface=surface;return;}
+ in->unmatched_pointer_surface=NULL;
  in->pointer_surface=surface;
  if(in->pointer_handler)in->pointer_handler(in->pointer_data,p,s,true);
  in->px=wl_fixed_to_double(x);in->py=wl_fixed_to_double(y);in->pointer_inside=true;mouse(in,kAdd);mouse(in,kHover);
 }
 static void pointer_leave(void*d,struct wl_pointer*p,uint32_t s,struct wl_surface*surface){
  FwInput *in=d;
+ if(surface&&surface==in->unmatched_pointer_surface)in->unmatched_pointer_surface=NULL;
  if(surface&&surface!=in->pointer_surface)return;
  if(in->pointer_inside&&in->pointer_handler)in->pointer_handler(in->pointer_data,p,s,false);
  if(in->pointer_inside){if(in->pointer_buttons){in->pointer_buttons=0;mouse(in,kCancel);}mouse(in,kRemove);}
@@ -77,7 +81,11 @@ static void pointer_move(void*d,struct wl_pointer*p,uint32_t t,wl_fixed_t x,wl_f
 }
 static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t t,uint32_t b,uint32_t state){
  FwInput *in=d;(void)p;(void)t;
- if(!in->pointer_inside)return;
+ if(!in->pointer_inside){
+  if(state==WL_POINTER_BUTTON_STATE_PRESSED&&in->unmatched_pointer_surface&&in->unmatched_tap)
+   in->unmatched_tap(in->unmatched_tap_data,in->unmatched_pointer_surface);
+  return;
+ }
  if(state==WL_POINTER_BUTTON_STATE_PRESSED&&in->serial_handler)in->serial_handler(in->seat_data,serial);
  int64_t bit;
  switch(b){
@@ -115,7 +123,10 @@ static void finger(FwInput *in,int i,FlutterPointerPhase phase){
 static void touch_down(void*d,struct wl_touch*p,uint32_t serial,uint32_t t,struct wl_surface*surface,int32_t id,wl_fixed_t x,wl_fixed_t y){
  FwInput *in=d;(void)p;(void)t;
  double scale;FlutterViewId view;
- if(!in->engine||!input_target(in,surface,&scale,&view))return;
+ if(!in->engine||!input_target(in,surface,&scale,&view)){
+  if(surface&&in->unmatched_tap)in->unmatched_tap(in->unmatched_tap_data,surface);
+  return;
+ }
  if(in->serial_handler)in->serial_handler(in->seat_data,serial);
  for(int i=0;i<16;i++)if(!in->fingers[i].active){
   in->fingers[i].active=true;in->fingers[i].id=id;in->fingers[i].surface=surface;in->fingers[i].x=wl_fixed_to_double(x);in->fingers[i].y=wl_fixed_to_double(y);
@@ -209,6 +220,8 @@ static void pen_frame(void *d,struct zwp_tablet_tool_v2 *t,uint32_t time){
    }else if((p->moved||(p->down&&p->pressure_changed))&&!p->release){pen_input(p,p->down?kMove:kHover);}
    if(p->release&&p->down){p->down=false;pen_input(p,kUp);}
   }
+ }else if(p->press&&p->surface&&in->unmatched_tap){
+  in->unmatched_tap(in->unmatched_tap_data,p->surface);
  }
  if(p->leave)pen_reset(p);
  p->moved=p->press=p->release=p->pressure_changed=false;
@@ -285,6 +298,9 @@ void fw_input_set_target(FwInput *in,struct wl_surface *s,FlutterEngine e,double
 }
 void fw_input_set_resolver(FwInput *in,FwInputResolve resolve,void *userdata){
  in->resolve=resolve;in->resolve_data=userdata;
+}
+void fw_input_set_unmatched_tap_handler(FwInput *in,FwInputSurfaceTap handler,void *userdata){
+ in->unmatched_tap=handler;in->unmatched_tap_data=userdata;
 }
 struct wl_surface *fw_input_pointer_surface(FwInput *in){return in->pointer_surface;}
 void fw_input_forget_surface(FwInput *in,struct wl_surface *surface){

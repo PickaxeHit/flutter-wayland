@@ -2,7 +2,7 @@
 #include "platform.h"
 
 typedef struct FwClipboard FwClipboard;
-FwClipboard *fw_clipboard_new(GMainContext *context);
+FwClipboard *fw_clipboard_new(FwHost *host, GMainContext *context);
 void fw_clipboard_free(FwClipboard *clipboard);
 void fw_clipboard_attach(FwClipboard *clipboard, struct wl_data_device_manager *manager,
                          struct wl_seat *seat);

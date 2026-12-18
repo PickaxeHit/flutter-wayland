@@ -19,14 +19,17 @@ struct FwVulkan {
     VkQueue queue;
     uint32_t family;
     VkCommandPool pool;
-    VkCommandBuffer cmd;
-    VkFence copied;
     unsigned interval;
+    GMutex retired_lock;
+    GPtrArray *retired;
 };
 
 typedef struct {
     VkImage image;
     VkSemaphore ready;
+    VkCommandBuffer cmd;
+    VkFence copied;
+    bool submitted;
 } SwapImage;
 
 typedef struct {
@@ -37,6 +40,11 @@ typedef struct {
     VkExtent2D size;
 } VkStore;
 
+typedef struct {
+    VkStore *store;
+    VkFence fence;
+} RetiredStore;
+
 struct FwVkWindow {
     FwVulkan *vk;
     VkSurfaceKHR surface;
@@ -45,6 +53,7 @@ struct FwVkWindow {
     SwapImage *images;
     uint32_t count;
     VkExtent2D extent;
+    VkFormat format;
     VkStore *direct_image;
     int width, height;
     bool outdated;
@@ -224,12 +233,23 @@ static bool create_device(FwVulkan *vk) {
     vkGetDeviceQueue(vk->device, vk->family, 0, &vk->queue);
     VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = vk->family, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
-    if (!vk_ok(vkCreateCommandPool(vk->device, &pool, NULL, &vk->pool), "vkCreateCommandPool")) return false;
-    VkCommandBufferAllocateInfo cmd = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    if (!vk_ok(vkAllocateCommandBuffers(vk->device, &cmd, &vk->cmd), "vkAllocateCommandBuffers")) return false;
-    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    return vk_ok(vkCreateFence(vk->device, &fence, NULL, &vk->copied), "vkCreateFence");
+    return vk_ok(vkCreateCommandPool(vk->device, &pool, NULL, &vk->pool), "vkCreateCommandPool");
+}
+
+static void drain_retired(FwVulkan *vk, bool force_free) {
+    if (!vk || !vk->retired) return;
+    g_mutex_lock(&vk->retired_lock);
+    for (guint i = vk->retired->len; i > 0; i--) {
+        RetiredStore *r = g_ptr_array_index(vk->retired, i - 1);
+        bool ready = force_free ||
+            vkGetFenceStatus(vk->device, r->fence) == VK_SUCCESS;
+        if (!ready) continue;
+        vkDestroyFence(vk->device, r->fence, NULL);
+        free_store(r->store);
+        g_free(r);
+        g_ptr_array_remove_index_fast(vk->retired, i - 1);
+    }
+    g_mutex_unlock(&vk->retired_lock);
 }
 
 FwVulkan *fw_vk_create(struct wl_display *display, struct wl_surface *surface,
@@ -238,6 +258,8 @@ FwVulkan *fw_vk_create(struct wl_display *display, struct wl_surface *surface,
     FwVulkan *vk = g_new0(FwVulkan, 1);
     vk->display = display;
     vk->interval = interval;
+    g_mutex_init(&vk->retired_lock);
+    vk->retired = g_ptr_array_new();
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "flutter-wayland", .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo create = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -263,10 +285,15 @@ void fw_vk_destroy(FwVulkan *vk) {
     if (!vk) return;
     if (vk->device) {
         device_wait_idle(vk->device);
-        if (vk->copied) vkDestroyFence(vk->device, vk->copied, NULL);
+        drain_retired(vk, true);
         if (vk->pool) vkDestroyCommandPool(vk->device, vk->pool, NULL);
         vkDestroyDevice(vk->device, NULL);
     }
+    if (vk->retired) {
+        g_ptr_array_free(vk->retired, TRUE);
+        vk->retired = NULL;
+    }
+    g_mutex_clear(&vk->retired_lock);
     if (vk->instance) vkDestroyInstance(vk->instance, NULL);
     g_free(vk);
 }
@@ -293,8 +320,11 @@ static void clear_swapchain(FwVkWindow *window) {
     FwVulkan *vk = window->vk;
     if (window->swapchain) {
         queue_wait_idle(vk->queue);
-        for (uint32_t i = 0; i < window->count; i++)
+        for (uint32_t i = 0; i < window->count; i++) {
             if (window->images[i].ready) vkDestroySemaphore(vk->device, window->images[i].ready, NULL);
+            if (window->images[i].copied) vkDestroyFence(vk->device, window->images[i].copied, NULL);
+            if (window->images[i].cmd) vkFreeCommandBuffers(vk->device, vk->pool, 1, &window->images[i].cmd);
+        }
         vkDestroySwapchainKHR(vk->device, window->swapchain, NULL);
         window->swapchain = VK_NULL_HANDLE;
     }
@@ -387,6 +417,7 @@ fail:
 }
 
 bool fw_vk_create_store(FwVulkan *vk, const FlutterBackingStoreConfig *config, FlutterBackingStore *store) {
+    drain_retired(vk, false);
     VkStore *buffer = new_store(vk, config->size.width, config->size.height);
     if (!buffer) return false;
     store->type = kFlutterBackingStoreTypeVulkan;
@@ -416,10 +447,29 @@ FlutterVulkanImage fw_vk_acquire_image(FwVkWindow *window, FlutterUIntSize size)
 
 bool fw_vk_collect_store(const FlutterBackingStore *store) {
     VkStore *buffer = store->user_data;
-    /* Collection can follow a frame skipped during resize, which still queued
-     * Skia work. Ensure that work finished before releasing the image. */
-    queue_wait_idle(buffer->vk->queue);
-    free_store(buffer);
+    FwVulkan *vk = buffer->vk;
+    gint64 t0 = g_get_monotonic_time();
+    drain_retired(vk, false);
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    if (vk->retired &&
+        vkCreateFence(vk->device, &fence_info, NULL, &fence) == VK_SUCCESS &&
+        queue_submit(vk->queue, 0, NULL, fence) == VK_SUCCESS) {
+        RetiredStore *r = g_new(RetiredStore, 1);
+        r->store = buffer;
+        r->fence = fence;
+        g_mutex_lock(&vk->retired_lock);
+        g_ptr_array_add(vk->retired, r);
+        g_mutex_unlock(&vk->retired_lock);
+    } else {
+        if (fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, fence, NULL);
+        queue_wait_idle(vk->queue);
+        free_store(buffer);
+    }
+    gint64 dt = g_get_monotonic_time() - t0;
+    if (dt > 500) {
+        fprintf(stderr, "FW_VK_COLLECT us=%" G_GINT64_FORMAT "\n", dt);
+    }
     return true;
 }
 
@@ -470,6 +520,7 @@ static VkCompositeAlphaFlagBitsKHR alpha_mode(VkCompositeAlphaFlagsKHR modes) {
 }
 
 static VkResult create_swapchain(FwVkWindow *window, int width, int height) {
+    gint64 t0 = g_get_monotonic_time();
     FwVulkan *vk = window->vk;
     g_autofree VkImage *images = NULL;
     VkSurfaceCapabilitiesKHR caps;
@@ -504,6 +555,9 @@ static VkResult create_swapchain(FwVkWindow *window, int width, int height) {
     window->images = g_new0(SwapImage, count);
     window->count = count;
     VkSemaphoreCreateInfo semaphore = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkCommandBufferAllocateInfo cmd_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = vk->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     if (!window->acquired) {
         result = vkCreateSemaphore(vk->device, &semaphore, NULL, &window->acquired);
         if (result != VK_SUCCESS) goto fail;
@@ -512,11 +566,20 @@ static VkResult create_swapchain(FwVkWindow *window, int width, int height) {
         window->images[i].image = images[i];
         result = vkCreateSemaphore(vk->device, &semaphore, NULL, &window->images[i].ready);
         if (result != VK_SUCCESS) goto fail;
+        result = vkCreateFence(vk->device, &fence, NULL, &window->images[i].copied);
+        if (result != VK_SUCCESS) goto fail;
+        result = vkAllocateCommandBuffers(vk->device, &cmd_info, &window->images[i].cmd);
+        if (result != VK_SUCCESS) goto fail;
     }
     window->width = width;
     window->height = height;
     window->extent = extent;
+    window->format = format.format;
     window->outdated = false;
+    gint64 dt = g_get_monotonic_time() - t0;
+    if (dt > 500) {
+        fprintf(stderr, "FW_VK_SWAPCHAIN w=%d h=%d us=%" G_GINT64_FORMAT "\n", width, height, dt);
+    }
     return VK_SUCCESS;
 fail:
     clear_swapchain(window);
@@ -533,8 +596,7 @@ static void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old,
     vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &barrier);
 }
 
-static bool record_frame(FwVkWindow *window, const VkStore *buffer, VkImage target) {
-    VkCommandBuffer cmd = window->vk->cmd;
+static bool record_frame(FwVkWindow *window, const VkStore *buffer, VkImage target, VkCommandBuffer cmd) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (!vk_ok(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer") ||
@@ -549,12 +611,26 @@ static bool record_frame(FwVkWindow *window, const VkStore *buffer, VkImage targ
         image_barrier(cmd, buffer->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{0, 0, 0}, {buffer->size.width, buffer->size.height, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffsets = {{0, 0, 0}, {window->extent.width, window->extent.height, 1}}};
-        vkCmdBlitImage(cmd, buffer->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        if (buffer->size.width == window->extent.width &&
+            buffer->size.height == window->extent.height &&
+            window->format == VK_FORMAT_R8G8B8A8_UNORM) {
+            VkImageCopy copy = {
+                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .srcOffset = {0, 0, 0},
+                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .dstOffset = {0, 0, 0},
+                .extent = {window->extent.width, window->extent.height, 1},
+            };
+            vkCmdCopyImage(cmd, buffer->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        } else {
+            VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .srcOffsets = {{0, 0, 0}, {buffer->size.width, buffer->size.height, 1}},
+                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .dstOffsets = {{0, 0, 0}, {window->extent.width, window->extent.height, 1}}};
+            vkCmdBlitImage(cmd, buffer->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        }
         image_barrier(cmd, buffer->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
@@ -581,29 +657,33 @@ static FwVkPresentResult present_store(FwVkWindow *window, int width, int height
         window->acquired, VK_NULL_HANDLE, &index);
     if (result == VK_ERROR_OUT_OF_DATE_KHR) window->outdated = true;
     if (window->outdated || result == VK_TIMEOUT || result == VK_NOT_READY) return FW_VK_RETRY;
-    if (result == VK_SUBOPTIMAL_KHR) window->outdated = true;
-    else if (!vk_ok(result, "vkAcquireNextImageKHR")) return FW_VK_FAILED;
+    if (result != VK_SUBOPTIMAL_KHR && !vk_ok(result, "vkAcquireNextImageKHR")) return FW_VK_FAILED;
     SwapImage *image = &window->images[index];
-    if (!record_frame(window, buffer, image->image) ||
-        !vk_ok(vkResetFences(vk->device, 1, &vk->copied), "vkResetFences")) return FW_VK_FAILED;
+    if (image->submitted) {
+        if (!vk_ok(vkWaitForFences(vk->device, 1, &image->copied, VK_TRUE, UINT64_MAX), "vkWaitForFences"))
+            return FW_VK_FAILED;
+        image->submitted = false;
+    }
+    if (!vk_ok(vkResetFences(vk->device, 1, &image->copied), "vkResetFences") ||
+        !record_frame(window, buffer, image->image, image->cmd)) return FW_VK_FAILED;
 
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &window->acquired, .pWaitDstStageMask = &stage,
-        .commandBufferCount = 1, .pCommandBuffers = &vk->cmd,
+        .commandBufferCount = 1, .pCommandBuffers = &image->cmd,
         .signalSemaphoreCount = 1, .pSignalSemaphores = &image->ready};
-    if (!vk_ok(queue_submit(vk->queue, 1, &submit, vk->copied), "vkQueueSubmit")) return FW_VK_FAILED;
+    if (!vk_ok(queue_submit(vk->queue, 1, &submit, image->copied), "vkQueueSubmit")) return FW_VK_FAILED;
+    image->submitted = true;
     VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &image->ready,
         .swapchainCount = 1, .pSwapchains = &window->swapchain, .pImageIndices = &index};
     if (before_present) before_present(userdata);
     result = queue_present(vk->queue, &present);
-    if (!vk_ok(vkWaitForFences(vk->device, 1, &vk->copied, VK_TRUE, UINT64_MAX), "vkWaitForFences"))
-        return FW_VK_FAILED;
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         window->outdated = true;
         return FW_VK_RETRY;
     }
+    if (result == VK_SUBOPTIMAL_KHR) return FW_VK_PRESENTED;
     return vk_ok(result, "vkQueuePresentKHR") ? FW_VK_PRESENTED : FW_VK_FAILED;
 }
 

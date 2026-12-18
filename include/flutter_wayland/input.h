@@ -9,6 +9,7 @@ typedef void (*FwInputSeat)(void *userdata,struct wl_seat *seat,uint32_t capabil
 typedef void (*FwInputSerial)(void *userdata,uint32_t serial);
 typedef void (*FwInputPointer)(void *userdata,struct wl_pointer *pointer,uint32_t serial,bool entered);
 typedef bool (*FwInputResolve)(void *userdata,struct wl_surface *surface,double *scale,FlutterViewId *view);
+typedef void (*FwInputSurfaceTap)(void *userdata,struct wl_surface *surface);
 /* Use from the Wayland/Flutter platform thread. The caller owns the surface,
  * registry, and engine. Free the bridge before destroying those handles. */
 FwInput *fw_input_new(void);
@@ -20,6 +21,7 @@ void fw_input_set_seat_handlers(FwInput *in,FwInputSeat seat,FwInputSerial seria
 void fw_input_set_pointer_handler(FwInput *in,FwInputPointer pointer,void *userdata);
 /* Optional surface routing for hosts with several views on the same seat. */
 void fw_input_set_resolver(FwInput *in,FwInputResolve resolve,void *userdata);
+void fw_input_set_unmatched_tap_handler(FwInput *in,FwInputSurfaceTap handler,void *userdata);
 void fw_input_forget_surface(FwInput *in,struct wl_surface *surface);
 struct wl_surface *fw_input_pointer_surface(FwInput *in);
 bool fw_input_bind_global(FwInput *in,struct wl_registry *registry,uint32_t name,

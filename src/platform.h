@@ -11,6 +11,7 @@ void fw_platform_free(FwPlatform *platform);
 void fw_platform_start(FwPlatform *platform, FlutterEngine engine);
 void fw_platform_shutdown(FwPlatform *platform);
 void fw_platform_forget_surface(FwPlatform *platform, struct wl_surface *surface);
+void fw_platform_view_activated(FwPlatform *platform, struct wl_surface *surface);
 void fw_platform_request_exit(FwPlatform *platform);
 bool fw_platform_bind_global(FwPlatform *platform, struct wl_registry *registry,
                              uint32_t name, const char *interface, uint32_t version);

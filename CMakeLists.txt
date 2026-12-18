@@ -108,6 +108,7 @@ if(FLUTTER_WAYLAND_BUILD_HOST)
         wayland-client
         wayland-cursor
         glib-2.0
+        gio-2.0
         xkbcommon
         json-c
         vulkan
@@ -122,8 +123,11 @@ if(FLUTTER_WAYLAND_BUILD_HOST)
         "viewporter|${WAYLAND_PROTOCOLS_DIR}/stable/viewporter/viewporter.xml"
         "fractional-scale-v1|${WAYLAND_PROTOCOLS_DIR}/staging/fractional-scale/fractional-scale-v1.xml"
         "wlr-layer-shell|${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell.xml"
+        "virtual-keyboard-unstable-v1|${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml"
         "text-input-v3|${WAYLAND_PROTOCOLS_DIR}/unstable/text-input/text-input-unstable-v3.xml"
         "cursor-shape-v1|${WAYLAND_PROTOCOLS_DIR}/staging/cursor-shape/cursor-shape-v1.xml"
+        "ext-background-effect-v1|${WAYLAND_PROTOCOLS_DIR}/staging/ext-background-effect/ext-background-effect-v1.xml"
+        "ext-data-control-v1|${WAYLAND_PROTOCOLS_DIR}/staging/ext-data-control/ext-data-control-v1.xml"
     )
         string(REPLACE "|" ";" PARTS "${SPEC}")
         list(GET PARTS 0 PNAME)
@@ -138,7 +142,10 @@ if(FLUTTER_WAYLAND_BUILD_HOST)
         src/platform.c
         src/text.c
         src/clipboard.c
+        src/data_control.c
         src/cursor.c
+        src/vkb.c
+        src/fcitx.c
         src/egl.c
         src/vulkan.c
         ${FW_HOST_PROTO_SRCS}
