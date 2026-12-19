@@ -12,7 +12,8 @@ FwVkWindow *fw_vk_window_create(FwVulkan *vk, struct wl_surface *surface);
 void fw_vk_window_destroy(FwVkWindow *window);
 FlutterRendererConfig fw_vk_renderer(FwVulkan *vk, FlutterVulkanImageCallback acquire,
                                      FlutterVulkanPresentCallback present);
-bool fw_vk_create_store(FwVulkan *vk, const FlutterBackingStoreConfig *config, FlutterBackingStore *store);
+bool fw_vk_create_store(FwVulkan *vk, FwVkWindow *window, int view_w, int view_h,
+                        const FlutterBackingStoreConfig *config, FlutterBackingStore *store);
 bool fw_vk_collect_store(const FlutterBackingStore *store);
 typedef enum { FW_VK_FAILED, FW_VK_PRESENTED, FW_VK_RETRY } FwVkPresentResult;
 FwVkPresentResult fw_vk_present(FwVkWindow *window, int width, int height, const FlutterPresentViewInfo *info,

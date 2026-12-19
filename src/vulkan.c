@@ -9,7 +9,12 @@
 #include <string.h>
 
 static const char *instance_extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
-static const char *device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+static const char *optional_device_extensions[] = {
+    VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
+    VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
+    VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+    VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME,
+};
 
 struct FwVulkan {
     struct wl_display *display;
@@ -20,8 +25,12 @@ struct FwVulkan {
     uint32_t family;
     VkCommandPool pool;
     unsigned interval;
+    bool impeller;
+    const char *enabled_device_extensions[8];
+    uint32_t enabled_device_extension_count;
     GMutex retired_lock;
     GPtrArray *retired;
+    GPtrArray *store_pool;
 };
 
 typedef struct {
@@ -38,6 +47,11 @@ typedef struct {
     VkImage image;
     VkDeviceMemory memory;
     VkExtent2D size;
+    gint refs;
+    bool is_swapchain;
+    FwVkWindow *window;
+    VkSwapchainKHR swapchain;
+    uint32_t swap_index;
 } VkStore;
 
 typedef struct {
@@ -50,6 +64,7 @@ struct FwVkWindow {
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
     VkSemaphore acquired;
+    VkFence acquire_fence;
     SwapImage *images;
     uint32_t count;
     VkExtent2D extent;
@@ -57,11 +72,13 @@ struct FwVkWindow {
     VkStore *direct_image;
     int width, height;
     bool outdated;
+    bool direct_capable;
 };
 
 /* The engine and the host share an externally synchronized Vulkan queue. */
 static GMutex queue_lock;
 static void free_store(VkStore *buffer);
+static VkResult create_swapchain(FwVkWindow *window, int width, int height);
 
 static VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
     g_mutex_lock(&queue_lock);
@@ -222,13 +239,46 @@ static bool create_device(FwVulkan *vk) {
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = vk->family, .queueCount = 1, .pQueuePriorities = &priority};
-    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
-    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &ycbcr};
-    vkGetPhysicalDeviceFeatures2(vk->physical, &features);
-    VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features,
+
+    /* Collect supported optional device extensions (avoid enabling unneeded ones). */
+    vk->enabled_device_extension_count = 0;
+    vk->enabled_device_extensions[vk->enabled_device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    uint32_t avail_count = 0;
+    if (vkEnumerateDeviceExtensionProperties(vk->physical, NULL, &avail_count, NULL) == VK_SUCCESS && avail_count) {
+        g_autofree VkExtensionProperties *avail = g_new(VkExtensionProperties, avail_count);
+        if (vkEnumerateDeviceExtensionProperties(vk->physical, NULL, &avail_count, avail) == VK_SUCCESS) {
+            for (size_t i = 0; i < G_N_ELEMENTS(optional_device_extensions); i++) {
+                for (uint32_t j = 0; j < avail_count; j++) {
+                    if (!strcmp(avail[j].extensionName, optional_device_extensions[i])) {
+                        vk->enabled_device_extensions[vk->enabled_device_extension_count++] =
+                            optional_device_extensions[i];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Query supported features, then enable ONLY what Flutter/Impeller/Skia need.
+     * Critically, leave robustBufferAccess = VK_FALSE so Adreno/Turnip avoids
+     * per-load bounds checks in every shader. */
+    VkPhysicalDevice16BitStorageFeatures sup_16bit = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures sup_ycbcr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+        .pNext = &sup_16bit};
+    VkPhysicalDeviceFeatures2 supported = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sup_ycbcr};
+    vkGetPhysicalDeviceFeatures2(vk->physical, &supported);
+
+    /* Enable supported features (Skia queries physical device features and
+     * assumes they are enabled), but explicitly disable robustBufferAccess so
+     * Adreno/Turnip avoids per-load bounds checks in every shader. */
+    supported.features.robustBufferAccess = VK_FALSE;
+    VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &supported,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
-        .enabledExtensionCount = G_N_ELEMENTS(device_extensions), .ppEnabledExtensionNames = device_extensions};
+        .enabledExtensionCount = vk->enabled_device_extension_count,
+        .ppEnabledExtensionNames = vk->enabled_device_extensions};
     if (!vk_ok(vkCreateDevice(vk->physical, &device, NULL, &vk->device), "vkCreateDevice")) return false;
     vkGetDeviceQueue(vk->device, vk->family, 0, &vk->queue);
     VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -245,9 +295,19 @@ static void drain_retired(FwVulkan *vk, bool force_free) {
             vkGetFenceStatus(vk->device, r->fence) == VK_SUCCESS;
         if (!ready) continue;
         vkDestroyFence(vk->device, r->fence, NULL);
-        free_store(r->store);
+        if (!force_free && vk->store_pool && vk->store_pool->len < 4) {
+            g_ptr_array_add(vk->store_pool, r->store);
+        } else {
+            free_store(r->store);
+        }
         g_free(r);
         g_ptr_array_remove_index_fast(vk->retired, i - 1);
+    }
+    if (force_free && vk->store_pool) {
+        for (guint i = 0; i < vk->store_pool->len; i++) {
+            free_store(g_ptr_array_index(vk->store_pool, i));
+        }
+        g_ptr_array_set_size(vk->store_pool, 0);
     }
     g_mutex_unlock(&vk->retired_lock);
 }
@@ -258,10 +318,12 @@ FwVulkan *fw_vk_create(struct wl_display *display, struct wl_surface *surface,
     FwVulkan *vk = g_new0(FwVulkan, 1);
     vk->display = display;
     vk->interval = interval;
+    vk->impeller = impeller;
     g_mutex_init(&vk->retired_lock);
     vk->retired = g_ptr_array_new();
+    vk->store_pool = g_ptr_array_new();
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "flutter-wayland", .apiVersion = VK_API_VERSION_1_1};
+        .pApplicationName = "flutter-wayland", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo create = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
         .enabledExtensionCount = G_N_ELEMENTS(instance_extensions), .ppEnabledExtensionNames = instance_extensions};
     if (!vk_ok(vkCreateInstance(&create, NULL, &vk->instance), "vkCreateInstance")) goto fail;
@@ -293,6 +355,10 @@ void fw_vk_destroy(FwVulkan *vk) {
         g_ptr_array_free(vk->retired, TRUE);
         vk->retired = NULL;
     }
+    if (vk->store_pool) {
+        g_ptr_array_free(vk->store_pool, TRUE);
+        vk->store_pool = NULL;
+    }
     g_mutex_clear(&vk->retired_lock);
     if (vk->instance) vkDestroyInstance(vk->instance, NULL);
     g_free(vk);
@@ -319,8 +385,11 @@ fail:
 static void clear_swapchain(FwVkWindow *window) {
     FwVulkan *vk = window->vk;
     if (window->swapchain) {
-        queue_wait_idle(vk->queue);
         for (uint32_t i = 0; i < window->count; i++) {
+            if (window->images[i].submitted && window->images[i].copied) {
+                vkWaitForFences(vk->device, 1, &window->images[i].copied, VK_TRUE, UINT64_MAX);
+                window->images[i].submitted = false;
+            }
             if (window->images[i].ready) vkDestroySemaphore(vk->device, window->images[i].ready, NULL);
             if (window->images[i].copied) vkDestroyFence(vk->device, window->images[i].copied, NULL);
             if (window->images[i].cmd) vkFreeCommandBuffers(vk->device, vk->pool, 1, &window->images[i].cmd);
@@ -340,6 +409,7 @@ void fw_vk_window_destroy(FwVkWindow *window) {
     }
     clear_swapchain(window);
     if (window->acquired) vkDestroySemaphore(window->vk->device, window->acquired, NULL);
+    if (window->acquire_fence) vkDestroyFence(window->vk->device, window->acquire_fence, NULL);
     if (window->surface) vkDestroySurfaceKHR(window->vk->instance, window->surface, NULL);
     g_free(window);
 }
@@ -362,15 +432,51 @@ FlutterRendererConfig fw_vk_renderer(FwVulkan *vk, FlutterVulkanImageCallback ac
         .queue_family_index = vk->family, .queue = vk->queue,
         .enabled_instance_extension_count = G_N_ELEMENTS(instance_extensions),
         .enabled_instance_extensions = instance_extensions,
-        .enabled_device_extension_count = G_N_ELEMENTS(device_extensions),
-        .enabled_device_extensions = device_extensions,
-        .get_instance_proc_address_callback = acquire ? get_impeller_proc : get_proc,
+        .enabled_device_extension_count = vk->enabled_device_extension_count,
+        .enabled_device_extensions = vk->enabled_device_extensions,
+        .get_instance_proc_address_callback = (vk->impeller || acquire) ? get_impeller_proc : get_proc,
         .get_next_image_callback = acquire ? acquire : unused_image,
         .present_image_callback = present ? present : unused_present
     }};
 }
 
-static void release_image(void *data) { (void)data; }
+static void retire_store(VkStore *buffer) {
+    if (buffer->is_swapchain) {
+        g_free(buffer);
+        return;
+    }
+    FwVulkan *vk = buffer->vk;
+    gint64 t0 = g_get_monotonic_time();
+    drain_retired(vk, false);
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    if (vk->retired &&
+        vkCreateFence(vk->device, &fence_info, NULL, &fence) == VK_SUCCESS &&
+        queue_submit(vk->queue, 0, NULL, fence) == VK_SUCCESS) {
+        RetiredStore *r = g_new(RetiredStore, 1);
+        r->store = buffer;
+        r->fence = fence;
+        g_mutex_lock(&vk->retired_lock);
+        g_ptr_array_add(vk->retired, r);
+        g_mutex_unlock(&vk->retired_lock);
+    } else {
+        if (fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, fence, NULL);
+        queue_wait_idle(vk->queue);
+        free_store(buffer);
+    }
+    gint64 dt = g_get_monotonic_time() - t0;
+    if (dt > 500) {
+        fprintf(stderr, "FW_VK_COLLECT us=%" G_GINT64_FORMAT "\n", dt);
+    }
+}
+
+static void release_image(void *data) {
+    VkStore *buffer = data;
+    if (!buffer || !buffer->vk->impeller) return;
+    if (g_atomic_int_dec_and_test(&buffer->refs)) {
+        retire_store(buffer);
+    }
+}
 
 static void free_store(VkStore *buffer) {
     if (buffer->image) vkDestroyImage(buffer->vk->device, buffer->image, NULL);
@@ -416,14 +522,85 @@ fail:
     return NULL;
 }
 
-bool fw_vk_create_store(FwVulkan *vk, const FlutterBackingStoreConfig *config, FlutterBackingStore *store) {
+bool fw_vk_create_store(FwVulkan *vk, FwVkWindow *window, int view_w, int view_h,
+                        const FlutterBackingStoreConfig *config, FlutterBackingStore *store) {
     drain_retired(vk, false);
-    VkStore *buffer = new_store(vk, config->size.width, config->size.height);
+
+    /* Zero-copy direct-to-swapchain fast path: render directly into an acquired
+     * Wayland swapchain image instead of an offscreen VkStore + vkCmdCopyImage. */
+    if (window && view_w > 0 && view_h > 0 &&
+        view_w == (int)config->size.width && view_h == (int)config->size.height) {
+        if (!window->swapchain || window->outdated ||
+            window->width != view_w || window->height != view_h) {
+            create_swapchain(window, view_w, view_h);
+        }
+        if (window->swapchain && window->direct_capable && window->acquire_fence &&
+            window->extent.width == (uint32_t)view_w &&
+            window->extent.height == (uint32_t)view_h) {
+            uint32_t index = 0;
+            VkResult ar = vkAcquireNextImageKHR(vk->device, window->swapchain, 10000000,
+                VK_NULL_HANDLE, window->acquire_fence, &index);
+            if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+                window->outdated = true;
+            } else if (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR) {
+                if (vkWaitForFences(vk->device, 1, &window->acquire_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
+                    vkResetFences(vk->device, 1, &window->acquire_fence) == VK_SUCCESS) {
+                    SwapImage *slot = &window->images[index];
+                    if (slot->submitted) {
+                        vkWaitForFences(vk->device, 1, &slot->copied, VK_TRUE, UINT64_MAX);
+                        slot->submitted = false;
+                    }
+                    VkStore *buffer = g_new0(VkStore, 1);
+                    buffer->vk = vk;
+                    buffer->is_swapchain = true;
+                    buffer->window = window;
+                    buffer->swapchain = window->swapchain;
+                    buffer->swap_index = index;
+                    buffer->image = slot->image;
+                    buffer->size = window->extent;
+                    buffer->flutter = (FlutterVulkanImage){
+                        .struct_size = sizeof(FlutterVulkanImage),
+                        .image = (FlutterVulkanImageHandle)slot->image,
+                        .format = window->format};
+                    buffer->refs = vk->impeller ? 2 : 1;
+                    store->type = kFlutterBackingStoreTypeVulkan;
+                    store->user_data = buffer;
+                    store->vulkan = (FlutterVulkanBackingStore){
+                        .struct_size = sizeof(FlutterVulkanBackingStore),
+                        .image = &buffer->flutter,
+                        .user_data = buffer,
+                        .destruction_callback = vk->impeller ? release_image : NULL,
+                        .presentation_layout = vk->impeller ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : 0};
+                    return true;
+                }
+            }
+        }
+    }
+
+    VkStore *buffer = NULL;
+    if (vk->store_pool) {
+        g_mutex_lock(&vk->retired_lock);
+        for (guint i = vk->store_pool->len; i > 0; i--) {
+            VkStore *cand = g_ptr_array_index(vk->store_pool, i - 1);
+            if (cand->size.width == (uint32_t)config->size.width &&
+                cand->size.height == (uint32_t)config->size.height) {
+                buffer = cand;
+                g_ptr_array_remove_index_fast(vk->store_pool, i - 1);
+                break;
+            }
+        }
+        g_mutex_unlock(&vk->retired_lock);
+    }
+    if (!buffer) {
+        buffer = new_store(vk, config->size.width, config->size.height);
+    }
     if (!buffer) return false;
+    buffer->refs = vk->impeller ? 2 : 1;
     store->type = kFlutterBackingStoreTypeVulkan;
     store->user_data = buffer;
     store->vulkan = (FlutterVulkanBackingStore){.struct_size = sizeof(FlutterVulkanBackingStore),
-        .image = &buffer->flutter, .destruction_callback = release_image};
+        .image = &buffer->flutter, .user_data = buffer,
+        .destruction_callback = vk->impeller ? release_image : NULL};
     return true;
 }
 
@@ -447,28 +624,8 @@ FlutterVulkanImage fw_vk_acquire_image(FwVkWindow *window, FlutterUIntSize size)
 
 bool fw_vk_collect_store(const FlutterBackingStore *store) {
     VkStore *buffer = store->user_data;
-    FwVulkan *vk = buffer->vk;
-    gint64 t0 = g_get_monotonic_time();
-    drain_retired(vk, false);
-    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkFence fence = VK_NULL_HANDLE;
-    if (vk->retired &&
-        vkCreateFence(vk->device, &fence_info, NULL, &fence) == VK_SUCCESS &&
-        queue_submit(vk->queue, 0, NULL, fence) == VK_SUCCESS) {
-        RetiredStore *r = g_new(RetiredStore, 1);
-        r->store = buffer;
-        r->fence = fence;
-        g_mutex_lock(&vk->retired_lock);
-        g_ptr_array_add(vk->retired, r);
-        g_mutex_unlock(&vk->retired_lock);
-    } else {
-        if (fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, fence, NULL);
-        queue_wait_idle(vk->queue);
-        free_store(buffer);
-    }
-    gint64 dt = g_get_monotonic_time() - t0;
-    if (dt > 500) {
-        fprintf(stderr, "FW_VK_COLLECT us=%" G_GINT64_FORMAT "\n", dt);
+    if (buffer && g_atomic_int_dec_and_test(&buffer->refs)) {
+        retire_store(buffer);
     }
     return true;
 }
@@ -534,12 +691,22 @@ static VkResult create_swapchain(FwVkWindow *window, int width, int height) {
         CLAMP((uint32_t)width, caps.minImageExtent.width, caps.maxImageExtent.width),
         CLAMP((uint32_t)height, caps.minImageExtent.height, caps.maxImageExtent.height)};
     if (!extent.width || !extent.height) return VK_NOT_READY;
-    uint32_t count = caps.minImageCount + 1;
+    uint32_t count = MAX(caps.minImageCount, 3u);
     if (caps.maxImageCount) count = MIN(count, caps.maxImageCount);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bool direct_capable = false;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+            usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (caps.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT)
+            usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        direct_capable = true;
+    }
     VkSwapchainCreateInfoKHR info = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = window->surface, .minImageCount = count, .imageFormat = format.format,
         .imageColorSpace = format.colorSpace, .imageExtent = extent, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .imageUsage = usage, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = caps.currentTransform, .compositeAlpha = alpha_mode(caps.supportedCompositeAlpha),
         .presentMode = present_mode(window), .clipped = VK_TRUE, .oldSwapchain = window->swapchain};
     VkSwapchainKHR replacement = VK_NULL_HANDLE;
@@ -562,6 +729,10 @@ static VkResult create_swapchain(FwVkWindow *window, int width, int height) {
         result = vkCreateSemaphore(vk->device, &semaphore, NULL, &window->acquired);
         if (result != VK_SUCCESS) goto fail;
     }
+    if (!window->acquire_fence) {
+        result = vkCreateFence(vk->device, &fence, NULL, &window->acquire_fence);
+        if (result != VK_SUCCESS) goto fail;
+    }
     for (uint32_t i = 0; i < count; i++) {
         window->images[i].image = images[i];
         result = vkCreateSemaphore(vk->device, &semaphore, NULL, &window->images[i].ready);
@@ -576,6 +747,7 @@ static VkResult create_swapchain(FwVkWindow *window, int width, int height) {
     window->extent = extent;
     window->format = format.format;
     window->outdated = false;
+    window->direct_capable = direct_capable;
     gint64 dt = g_get_monotonic_time() - t0;
     if (dt > 500) {
         fprintf(stderr, "FW_VK_SWAPCHAIN w=%d h=%d us=%" G_GINT64_FORMAT "\n", width, height, dt);
@@ -606,9 +778,13 @@ static bool record_frame(FwVkWindow *window, const VkStore *buffer, VkImage targ
     image_barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (buffer) {
-        /* Both engine paths submit their render target in color-attachment
-         * layout. Restore it after the copy. */
-        image_barrier(cmd, buffer->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        /* Impeller hands backing stores back in VK_IMAGE_LAYOUT_GENERAL by
+         * default (no extra engine layout-transition submit), whereas Skia
+         * leaves them in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL. */
+        VkImageLayout store_layout = window->vk->impeller
+            ? VK_IMAGE_LAYOUT_GENERAL
+            : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        image_barrier(cmd, buffer->image, store_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         if (buffer->size.width == window->extent.width &&
@@ -631,7 +807,7 @@ static bool record_frame(FwVkWindow *window, const VkStore *buffer, VkImage targ
             vkCmdBlitImage(cmd, buffer->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
         }
-        image_barrier(cmd, buffer->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        image_barrier(cmd, buffer->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, store_layout,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     } else {
@@ -644,9 +820,54 @@ static bool record_frame(FwVkWindow *window, const VkStore *buffer, VkImage targ
     return vk_ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 }
 
+static bool record_direct_present_barrier(VkImage target, VkCommandBuffer cmd) {
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (!vk_ok(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer") ||
+        !vk_ok(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer")) return false;
+    image_barrier(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+    return vk_ok(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+}
+
 static FwVkPresentResult present_store(FwVkWindow *window, int width, int height, const VkStore *buffer,
                                        VoidCallback before_present, void *userdata) {
     FwVulkan *vk = window->vk;
+    drain_retired(vk, false);
+
+    /* Zero-copy direct-to-swapchain fast path: no vkCmdCopyImage! */
+    if (buffer && buffer->is_swapchain &&
+        buffer->window == window && buffer->swapchain == window->swapchain &&
+        buffer->swap_index < window->count) {
+        uint32_t index = buffer->swap_index;
+        SwapImage *image = &window->images[index];
+        if (!vk_ok(vkResetFences(vk->device, 1, &image->copied), "vkResetFences"))
+            return FW_VK_FAILED;
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .signalSemaphoreCount = 1, .pSignalSemaphores = &image->ready};
+        if (!vk->impeller) {
+            if (!record_direct_present_barrier(image->image, image->cmd))
+                return FW_VK_FAILED;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &image->cmd;
+        }
+        if (!vk_ok(queue_submit(vk->queue, 1, &submit, image->copied), "vkQueueSubmit"))
+            return FW_VK_FAILED;
+        image->submitted = true;
+        VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .waitSemaphoreCount = 1, .pWaitSemaphores = &image->ready,
+            .swapchainCount = 1, .pSwapchains = &window->swapchain, .pImageIndices = &index};
+        if (before_present) before_present(userdata);
+        VkResult result = queue_present(vk->queue, &present);
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            window->outdated = true;
+            return FW_VK_RETRY;
+        }
+        if (result == VK_SUBOPTIMAL_KHR) return FW_VK_PRESENTED;
+        return vk_ok(result, "vkQueuePresentKHR") ? FW_VK_PRESENTED : FW_VK_FAILED;
+    }
+
     if (!window->swapchain || window->outdated || window->width != width || window->height != height) {
         VkResult result = create_swapchain(window, width, height);
         if (result == VK_NOT_READY || result == VK_ERROR_OUT_OF_DATE_KHR) return FW_VK_RETRY;

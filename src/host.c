@@ -877,7 +877,17 @@ static bool create_store(const FlutterBackingStoreConfig *config, FlutterBacking
     FwHost *h = data;
     if (config->size.width <= 0 || config->size.height <= 0 ||
         config->size.width > INT_MAX || config->size.height > INT_MAX) return false;
-    return h->vk ? fw_vk_create_store(h->vk, config, store) : fw_egl_create_store(h->egl, config, store);
+    if (h->vk) {
+        g_mutex_lock(&h->surface_lock);
+        FwView *v = find_view(h, config->view_id);
+        FwVkWindow *vk_win = (v && v->active && !v->closing) ? v->vk : NULL;
+        int vw = vk_win ? v->pixel_w : 0;
+        int vh = vk_win ? v->pixel_h : 0;
+        bool ok = fw_vk_create_store(h->vk, vk_win, vw, vh, config, store);
+        g_mutex_unlock(&h->surface_lock);
+        return ok;
+    }
+    return fw_egl_create_store(h->egl, config, store);
 }
 
 static bool collect_store(const FlutterBackingStore *store, void *data) {
@@ -993,30 +1003,14 @@ static bool present_view(const FlutterPresentViewInfo *info) {
     FwVkPresentResult result = h->vk ? fw_vk_present(v->vk, v->pixel_w, v->pixel_h, info,
         request_presentation_feedback, v) :
         (fw_egl_present(v->egl, v->pixel_w, v->pixel_h, info) ? FW_VK_PRESENTED : FW_VK_FAILED);
-    return finish_present(v, result, info->layers_count != 0, start);
-}
-
-static FlutterVulkanImage acquire_impeller_image(void *data, const FlutterFrameInfo *frame) {
-    FwHost *h = data;
-    g_mutex_lock(&h->surface_lock);
-    FlutterVulkanImage image = fw_vk_acquire_image(h->primary->vk, frame->size);
-    g_mutex_unlock(&h->surface_lock);
-    if (!image.image) {
-        fputs("Unable to acquire a Vulkan image for Impeller\n", stderr);
-        g_atomic_int_set(&h->render_failed, 1);
-        wake(h);
+    if (v->pending_blur) {
+        if (apply_blur_regions_locked(h, v, v->pending_blur_rects, v->pending_blur_count)) {
+            wl_surface_commit(v->surface);
+            if (h->display) wl_display_flush(h->display);
+        }
+        v->pending_blur = false;
     }
-    return image;
-}
-
-static bool present_impeller_image(void *data, const FlutterVulkanImage *image) {
-    FwHost *h = data;
-    FwView *v = h->primary;
-    g_mutex_lock(&h->surface_lock);
-    gint64 start = g_get_monotonic_time();
-    FwVkPresentResult result = fw_vk_present_image(v->vk, v->pixel_w, v->pixel_h, image,
-        request_presentation_feedback, v);
-    return finish_present(v, result, true, start);
+    return finish_present(v, result, info->layers_count != 0, start);
 }
 
 static gint compare_job(gconstpointer a,gconstpointer b,gpointer d) {
@@ -1082,7 +1076,7 @@ static void detach_popup_locked(FwView *v) {
 }
 
 static FwView *open_window(FwHost *h, const FwWindowConfig *config) {
-    if (!h->engine || h->closed || h->config.renderer == FW_RENDERER_VULKAN_IMPELLER ||
+    if (!h->engine || h->closed ||
         config->width < 0 || config->height < 0 || h->last_view_id == INT64_MAX) return NULL;
     if (config->role == FW_LAYER ? !h->layer_shell : !h->wm) return NULL;
     if (config->role == FW_POPUP) {
@@ -1240,8 +1234,7 @@ static bool apply_blur_regions_locked(FwHost *h, FwView *v,
     if (valid == 0) {
         if (v->bg_effect) {
             ext_background_effect_surface_v1_set_blur_region(v->bg_effect, NULL);
-            ext_background_effect_surface_v1_destroy(v->bg_effect);
-            v->bg_effect = NULL;
+            wl_surface_damage_buffer(v->surface, 0, 0, INT32_MAX, INT32_MAX);
         }
         return true;
     }
@@ -1258,6 +1251,7 @@ static bool apply_blur_regions_locked(FwHost *h, FwView *v,
                                    rects[i].radius);
     }
     ext_background_effect_surface_v1_set_blur_region(v->bg_effect, r);
+    wl_surface_damage_buffer(v->surface, 0, 0, INT32_MAX, INT32_MAX);
     wl_region_destroy(r);
     return true;
 }
@@ -1871,21 +1865,26 @@ static void platform_message(const FlutterPlatformMessage *m,void *d) {
         FlutterEngineSendPlatformMessageResponse(h->engine,m->response_handle,NULL,0);
 }
 static bool init_engine(FwHost *h) {
-    bool direct = h->config.renderer == FW_RENDERER_VULKAN_IMPELLER;
-    FlutterRendererConfig renderer = h->vk ? fw_vk_renderer(h->vk,
-        direct ? acquire_impeller_image : NULL, direct ? present_impeller_image : NULL) : fw_egl_renderer();
+    bool impeller_vk = h->config.renderer == FW_RENDERER_VULKAN_IMPELLER;
+    FlutterRendererConfig renderer = h->vk ? fw_vk_renderer(h->vk, NULL, NULL) : fw_egl_renderer();
     FlutterCompositor compositor = {.struct_size = sizeof(compositor), .user_data = h,
         .create_backing_store_callback = create_store, .collect_backing_store_callback = collect_store,
-        .present_view_callback = present_view};
+        .present_view_callback = present_view,
+        .avoid_backing_store_cache = h->vk != NULL};
     FlutterTaskRunnerDescription task={.struct_size=sizeof(task),.user_data=h,
         .runs_task_on_current_thread_callback=here,.post_task_callback=post,.identifier=1};
     FlutterCustomTaskRunners runners={.struct_size=sizeof(runners),.platform_task_runner=&task};
     const char *flags[]={"flutter-wayland","--disable-vm-service",
-        h->config.enable_impeller && (!h->vk || direct) ? "--enable-impeller" : "--disable-impeller"};
+        h->config.enable_impeller && (!h->vk || impeller_vk) ? "--enable-impeller" : "--disable-impeller"};
+    const char *xdg_cache = g_get_user_cache_dir();
+    const char *cache_app = (h->config.app_id && h->config.app_id[0]) ? h->config.app_id : "flutter-wayland";
+    g_autofree char *cache_path = xdg_cache ? g_build_filename(xdg_cache, cache_app, NULL) : NULL;
+    if (cache_path) g_mkdir_with_parents(cache_path, 0700);
     FlutterProjectArgs args={.struct_size=sizeof(args),.assets_path=h->config.assets,
         .icu_data_path=h->config.icu_data,.command_line_argc=3,.command_line_argv=flags,
-        .custom_task_runners=&runners,.platform_message_callback=platform_message,.compositor=direct ? NULL : &compositor,
+        .custom_task_runners=&runners,.platform_message_callback=platform_message,.compositor=&compositor,
         .vsync_callback=vsync,.shutdown_dart_vm_when_done=true,
+        .persistent_cache_path=cache_path,
         .custom_dart_entrypoint=h->config.entrypoint,.dart_entrypoint_argc=h->config.dart_argc,
         .dart_entrypoint_argv=h->config.dart_argv};
     if (FlutterEngineRunsAOTCompiledDartCode()) {
@@ -2006,9 +2005,8 @@ int fw_host_run(const FwHostConfig *c) {
         c->dart_argc<0 || (c->dart_argc && !c->dart_argv) ||
         (c->renderer != FW_RENDERER_OPENGL && c->renderer != FW_RENDERER_VULKAN &&
          c->renderer != FW_RENDERER_VULKAN_IMPELLER)) return 2;
-    if (c->renderer == FW_RENDERER_VULKAN_IMPELLER &&
-        ((!c->enable_impeller) || (c->window_titles && *c->window_titles))) {
-        fputs("vulkan-impeller requires Impeller and a single window (--window is unavailable)\n", stderr);
+    if (c->renderer == FW_RENDERER_VULKAN_IMPELLER && !c->enable_impeller) {
+        fputs("vulkan-impeller requires Impeller (cannot combine with --no-impeller)\n", stderr);
         return 2;
     }
     if (FlutterEngineRunsAOTCompiledDartCode() != (c->aot_library != NULL)) {
