@@ -12,22 +12,33 @@
 #include <unistd.h>
 
 #define DC_TEXT_LIMIT (2 * 1024 * 1024)
-#define DC_IMAGE_LIMIT (8 * 1024 * 1024)
+#define DC_IMAGE_LIMIT (32 * 1024 * 1024)
 #define DC_TRANSFER_LIMIT 32
-#define DC_SELF_MIME "application/x-flutter-wayland-clipboard-owned"
+#define DC_SELF_MIME_PREFIX "application/x-flutter-wayland-clipboard-owned-"
 #define DC_SECRET_MIME "x-kde-passwordManagerHint"
 
 typedef enum {
     DC_KIND_NONE = 0,
     DC_KIND_TEXT = 1,
     DC_KIND_IMAGE = 2,
+    DC_KIND_FILES = 3,
 } DcKind;
 
 typedef struct {
+    char *mime;
+    GBytes *bytes;
+} DcFormat;
+
+typedef struct {
+    FwDataControl *dc;
     struct ext_data_control_offer_v1 *proxy;
+    char *file_mime;
     char *text_mime;
+    char *rich_mime;
     char *image_mime;
+    unsigned file_pref;
     unsigned text_pref;
+    unsigned rich_pref;
     unsigned image_pref;
     bool is_self;
     bool is_secret;
@@ -44,6 +55,12 @@ typedef struct {
     gsize limit;
     DcKind kind;
     char *mime;
+    /* Optional follow-up receive for companion rich MIME (e.g. text/html). */
+    struct ext_data_control_offer_v1 *offer_proxy;
+    char *pending_rich_mime;
+    bool is_rich_followup;
+    char *primary_mime;
+    GBytes *primary_bytes;
 } DcTransfer;
 
 struct FwDataControl {
@@ -63,13 +80,20 @@ struct FwDataControl {
     DcKind last_kind;
     char *last_mime;
     GBytes *last_bytes;
+    char *last_rich_mime;
+    GBytes *last_rich_bytes;
 
     DcKind owned_kind;
-    char *owned_mime;
-    GBytes *owned_bytes;
+    GPtrArray *owned_formats; /* DcFormat* */
+    char *self_mime;
 
     bool explicit_clear;
     bool shutting_down;
+};
+
+static const char *const file_mimes[] = {
+    "text/uri-list",
+    "x-special/gnome-copied-files",
 };
 
 static const char *const text_mimes[] = {
@@ -78,17 +102,47 @@ static const char *const text_mimes[] = {
     "text/plain",
 };
 
+static const char *const rich_mimes[] = {
+    "text/html",
+    "text/tab-separated-values",
+    "text/rtf",
+};
+
 static const char *const image_mimes[] = {
     "image/png",
     "image/jpeg",
     "image/webp",
+    "image/bmp",
+    "image/gif",
+    "image/svg+xml",
 };
+
+static void format_free(gpointer data) {
+    DcFormat *f = data;
+    if (!f) return;
+    g_free(f->mime);
+    if (f->bytes) g_bytes_unref(f->bytes);
+    g_free(f);
+}
+
+static void formats_add(GPtrArray *arr, const char *mime, GBytes *bytes) {
+    if (!arr || !mime || !bytes) return;
+    for (guint i = 0; i < arr->len; i++) {
+        DcFormat *existing = g_ptr_array_index(arr, i);
+        if (!g_ascii_strcasecmp(existing->mime, mime)) return;
+    }
+    DcFormat *f = g_new0(DcFormat, 1);
+    f->mime = g_strdup(mime);
+    f->bytes = g_bytes_ref(bytes);
+    g_ptr_array_add(arr, f);
+}
 
 static void flush_display(FwDataControl *dc) {
     if (dc && dc->display) wl_display_flush(dc->display);
 }
 
-static struct json_object *build_payload(DcKind kind, const char *mime, GBytes *bytes) {
+static struct json_object *build_payload(DcKind kind, const char *mime, GBytes *bytes,
+                                         const char *rich_mime, GBytes *rich_bytes) {
     if (kind == DC_KIND_NONE || !mime || !bytes) return NULL;
     gsize len = 0;
     const void *ptr = g_bytes_get_data(bytes, &len);
@@ -97,13 +151,25 @@ static struct json_object *build_payload(DcKind kind, const char *mime, GBytes *
     struct json_object *obj = json_object_new_object();
     json_object_object_add(obj, "mime", json_object_new_string(mime));
     json_object_object_add(obj, "byteSize", json_object_new_int64((int64_t)len));
-    if (kind == DC_KIND_TEXT) {
+    if (kind == DC_KIND_TEXT || kind == DC_KIND_FILES) {
         if (!g_utf8_validate((const char *)ptr, (gssize)len, NULL)) {
             json_object_put(obj);
             return NULL;
         }
-        json_object_object_add(obj, "kind", json_object_new_string("text"));
-        json_object_object_add(obj, "text", json_object_new_string_len((const char *)ptr, (int)len));
+        json_object_object_add(obj, "kind",
+            json_object_new_string(kind == DC_KIND_FILES ? "files" : "text"));
+        json_object_object_add(obj, "text",
+            json_object_new_string_len((const char *)ptr, (int)len));
+        if (kind == DC_KIND_TEXT && rich_mime && rich_bytes) {
+            gsize rlen = 0;
+            const void *rptr = g_bytes_get_data(rich_bytes, &rlen);
+            if (rptr && rlen > 0 && rlen <= G_MAXINT &&
+                g_utf8_validate((const char *)rptr, (gssize)rlen, NULL)) {
+                json_object_object_add(obj, "richMime", json_object_new_string(rich_mime));
+                json_object_object_add(obj, "richText",
+                    json_object_new_string_len((const char *)rptr, (int)rlen));
+            }
+        }
     } else if (kind == DC_KIND_IMAGE) {
         gchar *b64 = g_base64_encode((const guchar *)ptr, len);
         json_object_object_add(obj, "kind", json_object_new_string("image"));
@@ -119,7 +185,9 @@ static struct json_object *build_payload(DcKind kind, const char *mime, GBytes *
 static void offer_free(gpointer data) {
     DcOffer *offer = data;
     ext_data_control_offer_v1_destroy(offer->proxy);
+    g_free(offer->file_mime);
     g_free(offer->text_mime);
+    g_free(offer->rich_mime);
     g_free(offer->image_mime);
     g_free(offer);
 }
@@ -136,7 +204,8 @@ static void offer_mime(void *data, struct ext_data_control_offer_v1 *proxy, cons
     (void)proxy;
     DcOffer *offer = data;
     if (!mime) return;
-    if (!g_ascii_strcasecmp(mime, DC_SELF_MIME)) {
+    if (offer->dc && offer->dc->self_mime &&
+        !g_ascii_strcasecmp(mime, offer->dc->self_mime)) {
         offer->is_self = true;
         return;
     }
@@ -144,11 +213,27 @@ static void offer_mime(void *data, struct ext_data_control_offer_v1 *proxy, cons
         offer->is_secret = true;
         return;
     }
+    for (unsigned i = 0; i < offer->file_pref; i++) {
+        if (!g_ascii_strcasecmp(mime, file_mimes[i])) {
+            g_free(offer->file_mime);
+            offer->file_mime = g_strdup(mime);
+            offer->file_pref = i;
+            return;
+        }
+    }
     for (unsigned i = 0; i < offer->text_pref; i++) {
         if (!g_ascii_strcasecmp(mime, text_mimes[i])) {
             g_free(offer->text_mime);
             offer->text_mime = g_strdup(mime);
             offer->text_pref = i;
+            return;
+        }
+    }
+    for (unsigned i = 0; i < offer->rich_pref; i++) {
+        if (!g_ascii_strcasecmp(mime, rich_mimes[i])) {
+            g_free(offer->rich_mime);
+            offer->rich_mime = g_strdup(mime);
+            offer->rich_pref = i;
             return;
         }
     }
@@ -183,6 +268,9 @@ static void transfer_free(gpointer data) {
     if (t->bytes) g_byte_array_unref(t->bytes);
     if (t->output) g_bytes_unref(t->output);
     g_free(t->mime);
+    g_free(t->pending_rich_mime);
+    g_free(t->primary_mime);
+    if (t->primary_bytes) g_bytes_unref(t->primary_bytes);
     g_free(t);
 }
 
@@ -190,36 +278,107 @@ static void finish_transfer(DcTransfer *t) {
     g_ptr_array_remove_fast(t->dc->transfers, t);
 }
 
+static void complete_incoming(DcTransfer *t, bool eof);
+
 static gboolean transfer_timeout(gpointer data) {
     DcTransfer *t = data;
-    finish_transfer(t);
+    if (t->is_rich_followup) {
+        complete_incoming(t, false);
+    } else {
+        finish_transfer(t);
+    }
     return G_SOURCE_REMOVE;
+}
+
+static DcTransfer *transfer_new(FwDataControl *dc, int fd, bool outgoing);
+
+static void emit_incoming(FwDataControl *dc, DcKind kind, const char *mime, GBytes *bytes,
+                          const char *rich_mime, GBytes *rich_bytes) {
+    dc->last_kind = kind;
+    g_free(dc->last_mime);
+    dc->last_mime = g_strdup(mime);
+    g_clear_pointer(&dc->last_bytes, g_bytes_unref);
+    dc->last_bytes = g_bytes_ref(bytes);
+    g_clear_pointer(&dc->last_rich_mime, g_free);
+    g_clear_pointer(&dc->last_rich_bytes, g_bytes_unref);
+    if (rich_mime && rich_bytes) {
+        dc->last_rich_mime = g_strdup(rich_mime);
+        dc->last_rich_bytes = g_bytes_ref(rich_bytes);
+    }
+    dc->explicit_clear = false;
+
+    if (dc->engine) {
+        struct json_object *payload = build_payload(
+            dc->last_kind, dc->last_mime, dc->last_bytes,
+            dc->last_rich_mime, dc->last_rich_bytes);
+        if (payload) {
+            fw_send_call(dc->engine, "flutter_wayland/clipboard", "changed", payload);
+        }
+    }
 }
 
 static void complete_incoming(DcTransfer *t, bool eof) {
     FwDataControl *dc = t->dc;
-    if (!dc->shutting_down && eof && t->bytes && t->bytes->len > 0 && t->mime) {
+    if (dc->shutting_down) {
+        finish_transfer(t);
+        return;
+    }
+
+    if (t->is_rich_followup) {
+        GBytes *rich_bytes = NULL;
+        const char *rich_mime = NULL;
+        if (eof && t->bytes && t->bytes->len > 0 && t->mime &&
+            g_utf8_validate((const char *)t->bytes->data, (gssize)t->bytes->len, NULL)) {
+            rich_bytes = g_bytes_new(t->bytes->data, t->bytes->len);
+            rich_mime = t->mime;
+        }
+        if (t->primary_mime && t->primary_bytes) {
+            emit_incoming(dc, DC_KIND_TEXT, t->primary_mime, t->primary_bytes,
+                          rich_mime, rich_bytes);
+        }
+        if (rich_bytes) g_bytes_unref(rich_bytes);
+        finish_transfer(t);
+        return;
+    }
+
+    if (eof && t->bytes && t->bytes->len > 0 && t->mime) {
         bool valid = false;
-        if (t->kind == DC_KIND_TEXT) {
+        if (t->kind == DC_KIND_TEXT || t->kind == DC_KIND_FILES) {
             valid = g_utf8_validate((const char *)t->bytes->data, (gssize)t->bytes->len, NULL);
         } else if (t->kind == DC_KIND_IMAGE) {
             valid = true;
         }
         if (valid) {
             GBytes *bytes = g_bytes_new(t->bytes->data, t->bytes->len);
-            dc->last_kind = t->kind;
-            g_free(dc->last_mime);
-            dc->last_mime = g_strdup(t->mime);
-            g_clear_pointer(&dc->last_bytes, g_bytes_unref);
-            dc->last_bytes = bytes;
-            dc->explicit_clear = false;
+            if (t->kind == DC_KIND_TEXT && t->pending_rich_mime &&
+                dc->selection && dc->selection->proxy == t->offer_proxy &&
+                dc->transfers->len < DC_TRANSFER_LIMIT) {
+                int fds[2];
+                if (pipe2(fds, O_CLOEXEC) == 0) {
+                    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0) {
+                        ext_data_control_offer_v1_receive(
+                            dc->selection->proxy, t->pending_rich_mime, fds[1]);
+                        close(fds[1]);
+                        flush_display(dc);
 
-            if (dc->engine) {
-                struct json_object *payload = build_payload(dc->last_kind, dc->last_mime, dc->last_bytes);
-                if (payload) {
-                    fw_send_call(dc->engine, "flutter_wayland/clipboard", "changed", payload);
+                        DcTransfer *rt = transfer_new(dc, fds[0], false);
+                        rt->bytes = g_byte_array_new();
+                        rt->kind = DC_KIND_TEXT;
+                        rt->mime = g_strdup(t->pending_rich_mime);
+                        rt->limit = DC_TEXT_LIMIT;
+                        rt->is_rich_followup = true;
+                        rt->primary_mime = g_strdup(t->mime);
+                        rt->primary_bytes = bytes; /* takes ownership */
+                        dc->active_receive = rt;
+                        finish_transfer(t);
+                        return;
+                    }
+                    close(fds[0]);
+                    close(fds[1]);
                 }
             }
+            emit_incoming(dc, t->kind, t->mime, bytes, NULL, NULL);
+            g_bytes_unref(bytes);
         }
     }
     finish_transfer(t);
@@ -301,18 +460,29 @@ static DcTransfer *transfer_new(FwDataControl *dc, int fd, bool outgoing) {
     return t;
 }
 
+static GBytes *find_owned_bytes(FwDataControl *dc, const char *mime) {
+    if (!dc || !dc->owned_formats || dc->owned_formats->len == 0 || !mime) return NULL;
+    for (guint i = 0; i < dc->owned_formats->len; i++) {
+        DcFormat *f = g_ptr_array_index(dc->owned_formats, i);
+        if (!g_ascii_strcasecmp(f->mime, mime)) return f->bytes;
+    }
+    DcFormat *first = g_ptr_array_index(dc->owned_formats, 0);
+    return first ? first->bytes : NULL;
+}
+
 static void source_send(void *data, struct ext_data_control_source_v1 *source,
                         const char *mime, int32_t fd) {
     FwDataControl *dc = data;
-    if (source != dc->source || !dc->owned_bytes || !mime ||
-        !g_ascii_strcasecmp(mime, DC_SELF_MIME) ||
+    GBytes *payload = (source == dc->source) ? find_owned_bytes(dc, mime) : NULL;
+    if (!payload || !mime ||
+        (dc->self_mime && !g_ascii_strcasecmp(mime, dc->self_mime)) ||
         dc->transfers->len >= DC_TRANSFER_LIMIT ||
         fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
         close(fd);
         return;
     }
     DcTransfer *t = transfer_new(dc, fd, true);
-    t->output = g_bytes_ref(dc->owned_bytes);
+    t->output = g_bytes_ref(payload);
 }
 
 static void source_cancelled(void *data, struct ext_data_control_source_v1 *source) {
@@ -320,8 +490,7 @@ static void source_cancelled(void *data, struct ext_data_control_source_v1 *sour
     if (source != dc->source) return;
     ext_data_control_source_v1_destroy(source);
     dc->source = NULL;
-    g_clear_pointer(&dc->owned_mime, g_free);
-    g_clear_pointer(&dc->owned_bytes, g_bytes_unref);
+    if (dc->owned_formats) g_ptr_array_set_size(dc->owned_formats, 0);
     dc->owned_kind = DC_KIND_NONE;
 }
 
@@ -330,19 +499,28 @@ static const struct ext_data_control_source_v1_listener source_listener = {
     .cancelled = source_cancelled,
 };
 
-static bool set_selection_internal(FwDataControl *dc, DcKind kind, const char *mime, GBytes *bytes) {
-    if (!dc->manager || !dc->device || !bytes || !mime || kind == DC_KIND_NONE) return false;
-    struct ext_data_control_source_v1 *source = ext_data_control_manager_v1_create_data_source(dc->manager);
-    if (!source) return false;
-    ext_data_control_source_v1_add_listener(source, &source_listener, dc);
-    if (kind == DC_KIND_TEXT) {
-        for (size_t i = 0; i < G_N_ELEMENTS(text_mimes); i++) {
-            ext_data_control_source_v1_offer(source, text_mimes[i]);
-        }
-    } else {
-        ext_data_control_source_v1_offer(source, mime);
+static bool set_selection_formats(FwDataControl *dc, DcKind kind,
+                                  const char *primary_mime, GBytes *primary_bytes,
+                                  const char *rich_mime, GBytes *rich_bytes,
+                                  GPtrArray *offer_formats) {
+    if (!dc->manager || !dc->device || !primary_bytes || !primary_mime ||
+        kind == DC_KIND_NONE || !offer_formats || offer_formats->len == 0) {
+        if (offer_formats) g_ptr_array_unref(offer_formats);
+        return false;
     }
-    ext_data_control_source_v1_offer(source, DC_SELF_MIME);
+    struct ext_data_control_source_v1 *source = ext_data_control_manager_v1_create_data_source(dc->manager);
+    if (!source) {
+        g_ptr_array_unref(offer_formats);
+        return false;
+    }
+    ext_data_control_source_v1_add_listener(source, &source_listener, dc);
+    for (guint i = 0; i < offer_formats->len; i++) {
+        DcFormat *f = g_ptr_array_index(offer_formats, i);
+        ext_data_control_source_v1_offer(source, f->mime);
+    }
+    if (dc->self_mime) {
+        ext_data_control_source_v1_offer(source, dc->self_mime);
+    }
 
     ext_data_control_device_v1_set_selection(dc->device, source);
     if (dc->source) {
@@ -350,21 +528,22 @@ static bool set_selection_internal(FwDataControl *dc, DcKind kind, const char *m
     }
     dc->source = source;
 
-    GBytes *owned_ref = g_bytes_ref(bytes);
-    GBytes *last_ref = g_bytes_ref(bytes);
-    char *owned_mime = g_strdup(mime);
-    char *last_mime = g_strdup(mime);
-
-    g_clear_pointer(&dc->owned_bytes, g_bytes_unref);
-    g_free(dc->owned_mime);
-    dc->owned_bytes = owned_ref;
-    dc->owned_mime = owned_mime;
+    if (dc->owned_formats) g_ptr_array_unref(dc->owned_formats);
+    dc->owned_formats = offer_formats; /* takes ownership */
     dc->owned_kind = kind;
 
+    GBytes *last_ref = g_bytes_ref(primary_bytes);
+    char *last_mime = g_strdup(primary_mime);
     g_clear_pointer(&dc->last_bytes, g_bytes_unref);
     g_free(dc->last_mime);
     dc->last_bytes = last_ref;
     dc->last_mime = last_mime;
+    g_clear_pointer(&dc->last_rich_mime, g_free);
+    g_clear_pointer(&dc->last_rich_bytes, g_bytes_unref);
+    if (rich_mime && rich_bytes) {
+        dc->last_rich_mime = g_strdup(rich_mime);
+        dc->last_rich_bytes = g_bytes_ref(rich_bytes);
+    }
     dc->last_kind = kind;
     dc->explicit_clear = false;
 
@@ -372,13 +551,40 @@ static bool set_selection_internal(FwDataControl *dc, DcKind kind, const char *m
     return true;
 }
 
+static bool set_selection_simple(FwDataControl *dc, DcKind kind, const char *mime, GBytes *bytes,
+                                 const char *rich_mime, GBytes *rich_bytes) {
+    GPtrArray *formats = g_ptr_array_new_with_free_func(format_free);
+    if (kind == DC_KIND_TEXT) {
+        if (rich_mime && rich_bytes) {
+            formats_add(formats, rich_mime, rich_bytes);
+        }
+        for (size_t i = 0; i < G_N_ELEMENTS(text_mimes); i++) {
+            formats_add(formats, text_mimes[i], bytes);
+        }
+    } else if (kind == DC_KIND_FILES) {
+        formats_add(formats, mime, bytes);
+        if (g_ascii_strcasecmp(mime, "text/uri-list") != 0) {
+            formats_add(formats, "text/uri-list", bytes);
+        }
+        for (size_t i = 0; i < G_N_ELEMENTS(text_mimes); i++) {
+            formats_add(formats, text_mimes[i], bytes);
+        }
+    } else {
+        formats_add(formats, mime, bytes);
+    }
+    return set_selection_formats(dc, kind, mime, bytes, rich_mime, rich_bytes, formats);
+}
+
 static void on_data_offer(void *data, struct ext_data_control_device_v1 *device,
                           struct ext_data_control_offer_v1 *proxy) {
     (void)device;
     FwDataControl *dc = data;
     DcOffer *offer = g_new0(DcOffer, 1);
+    offer->dc = dc;
     offer->proxy = proxy;
+    offer->file_pref = G_N_ELEMENTS(file_mimes);
     offer->text_pref = G_N_ELEMENTS(text_mimes);
+    offer->rich_pref = G_N_ELEMENTS(rich_mimes);
     offer->image_pref = G_N_ELEMENTS(image_mimes);
     ext_data_control_offer_v1_add_listener(proxy, &offer_listener, offer);
     g_hash_table_insert(dc->offers, proxy, offer);
@@ -399,7 +605,8 @@ static void on_selection(void *data, struct ext_data_control_device_v1 *device,
 
     if (!proxy) {
         if (!dc->explicit_clear && dc->last_bytes && !dc->source && dc->last_mime) {
-            set_selection_internal(dc, dc->last_kind, dc->last_mime, dc->last_bytes);
+            set_selection_simple(dc, dc->last_kind, dc->last_mime, dc->last_bytes,
+                                 dc->last_rich_mime, dc->last_rich_bytes);
         }
         return;
     }
@@ -408,14 +615,24 @@ static void on_selection(void *data, struct ext_data_control_device_v1 *device,
 
     DcKind kind = DC_KIND_NONE;
     const char *mime = NULL;
+    const char *pending_rich = NULL;
     gsize limit = 0;
-    if (dc->selection->image_mime && !dc->selection->text_mime) {
+    if (dc->selection->file_mime) {
+        kind = DC_KIND_FILES;
+        mime = dc->selection->file_mime;
+        limit = DC_TEXT_LIMIT;
+    } else if (dc->selection->image_mime && !dc->selection->text_mime) {
         kind = DC_KIND_IMAGE;
         mime = dc->selection->image_mime;
         limit = DC_IMAGE_LIMIT;
     } else if (dc->selection->text_mime) {
         kind = DC_KIND_TEXT;
         mime = dc->selection->text_mime;
+        pending_rich = dc->selection->rich_mime;
+        limit = DC_TEXT_LIMIT;
+    } else if (dc->selection->rich_mime) {
+        kind = DC_KIND_TEXT;
+        mime = dc->selection->rich_mime;
         limit = DC_TEXT_LIMIT;
     }
     if (kind == DC_KIND_NONE || !mime || dc->transfers->len >= DC_TRANSFER_LIMIT) return;
@@ -436,6 +653,8 @@ static void on_selection(void *data, struct ext_data_control_device_v1 *device,
     t->kind = kind;
     t->mime = g_strdup(mime);
     t->limit = limit;
+    t->offer_proxy = dc->selection->proxy;
+    if (pending_rich) t->pending_rich_mime = g_strdup(pending_rich);
     dc->active_receive = t;
 }
 
@@ -477,6 +696,8 @@ FwDataControl *fw_data_control_new(FwHost *host, GMainContext *context) {
     dc->context = context;
     dc->offers = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, offer_free);
     dc->transfers = g_ptr_array_new_with_free_func(transfer_free);
+    dc->owned_formats = g_ptr_array_new_with_free_func(format_free);
+    dc->self_mime = g_strdup_printf("%s%ld", DC_SELF_MIME_PREFIX, (long)getpid());
     return dc;
 }
 
@@ -529,7 +750,9 @@ bool fw_data_control_message(FwDataControl *dc, const FlutterPlatformMessage *me
     if (!g_strcmp0(method, "isAvailable")) {
         fw_respond(engine, handle, json_object_new_boolean(dc->manager != NULL && dc->device != NULL));
     } else if (!g_strcmp0(method, "getCurrent")) {
-        fw_respond(engine, handle, build_payload(dc->last_kind, dc->last_mime, dc->last_bytes));
+        fw_respond(engine, handle,
+            build_payload(dc->last_kind, dc->last_mime, dc->last_bytes,
+                          dc->last_rich_mime, dc->last_rich_bytes));
     } else if (!g_strcmp0(method, "setText")) {
         struct json_object *text_obj = fw_json_get(args, "text");
         const char *str = fw_json_string(text_obj);
@@ -538,8 +761,60 @@ bool fw_data_control_message(FwDataControl *dc, const FlutterPlatformMessage *me
             fw_bad_arguments(engine, handle);
         } else {
             GBytes *bytes = g_bytes_new(str, (gsize)len);
-            bool ok = set_selection_internal(dc, DC_KIND_TEXT, text_mimes[0], bytes);
+            const char *rich_mime = fw_json_string(fw_json_get(args, "richMime"));
+            struct json_object *rich_obj = fw_json_get(args, "richText");
+            const char *rich_str = fw_json_string(rich_obj);
+            int rich_len = rich_str ? json_object_get_string_len(rich_obj) : 0;
+            GBytes *rich_bytes = NULL;
+            if (rich_mime && rich_mime[0] && rich_str && rich_len > 0 &&
+                rich_len <= DC_TEXT_LIMIT && g_utf8_validate(rich_str, rich_len, NULL)) {
+                rich_bytes = g_bytes_new(rich_str, (gsize)rich_len);
+            }
+            bool ok = set_selection_simple(
+                dc, DC_KIND_TEXT, text_mimes[0], bytes,
+                rich_bytes ? rich_mime : NULL, rich_bytes);
+            if (rich_bytes) g_bytes_unref(rich_bytes);
             g_bytes_unref(bytes);
+            fw_respond(engine, handle, json_object_new_boolean(ok));
+        }
+    } else if (!g_strcmp0(method, "setFiles")) {
+        struct json_object *uri_obj = fw_json_get(args, "uriList");
+        const char *uri_str = fw_json_string(uri_obj);
+        int uri_len = uri_str ? json_object_get_string_len(uri_obj) : 0;
+        if (!uri_str || uri_len <= 0 || uri_len > DC_TEXT_LIMIT ||
+            !g_utf8_validate(uri_str, uri_len, NULL)) {
+            fw_bad_arguments(engine, handle);
+        } else {
+            GBytes *uri_bytes = g_bytes_new(uri_str, (gsize)uri_len);
+            GPtrArray *formats = g_ptr_array_new_with_free_func(format_free);
+            formats_add(formats, "text/uri-list", uri_bytes);
+
+            struct json_object *gnome_obj = fw_json_get(args, "gnomeCopiedFiles");
+            const char *gnome_str = fw_json_string(gnome_obj);
+            int gnome_len = gnome_str ? json_object_get_string_len(gnome_obj) : 0;
+            if (gnome_str && gnome_len > 0 && gnome_len <= DC_TEXT_LIMIT &&
+                g_utf8_validate(gnome_str, gnome_len, NULL)) {
+                GBytes *gb = g_bytes_new(gnome_str, (gsize)gnome_len);
+                formats_add(formats, "x-special/gnome-copied-files", gb);
+                g_bytes_unref(gb);
+            }
+
+            struct json_object *plain_obj = fw_json_get(args, "plainText");
+            const char *plain_str = fw_json_string(plain_obj);
+            int plain_len = plain_str ? json_object_get_string_len(plain_obj) : 0;
+            GBytes *plain_bytes = NULL;
+            if (plain_str && plain_len > 0 && plain_len <= DC_TEXT_LIMIT &&
+                g_utf8_validate(plain_str, plain_len, NULL)) {
+                plain_bytes = g_bytes_new(plain_str, (gsize)plain_len);
+            }
+            for (size_t i = 0; i < G_N_ELEMENTS(text_mimes); i++) {
+                formats_add(formats, text_mimes[i], plain_bytes ? plain_bytes : uri_bytes);
+            }
+            if (plain_bytes) g_bytes_unref(plain_bytes);
+
+            bool ok = set_selection_formats(
+                dc, DC_KIND_FILES, "text/uri-list", uri_bytes, NULL, NULL, formats);
+            g_bytes_unref(uri_bytes);
             fw_respond(engine, handle, json_object_new_boolean(ok));
         }
     } else if (!g_strcmp0(method, "setImage")) {
@@ -555,7 +830,7 @@ bool fw_data_control_message(FwDataControl *dc, const FlutterPlatformMessage *me
                 fw_bad_arguments(engine, handle);
             } else {
                 GBytes *bytes = g_bytes_new_take(decoded, decoded_len);
-                bool ok = set_selection_internal(dc, DC_KIND_IMAGE, mime, bytes);
+                bool ok = set_selection_simple(dc, DC_KIND_IMAGE, mime, bytes, NULL, NULL);
                 g_bytes_unref(bytes);
                 fw_respond(engine, handle, json_object_new_boolean(ok));
             }
@@ -565,9 +840,10 @@ bool fw_data_control_message(FwDataControl *dc, const FlutterPlatformMessage *me
         dc->last_kind = DC_KIND_NONE;
         g_clear_pointer(&dc->last_mime, g_free);
         g_clear_pointer(&dc->last_bytes, g_bytes_unref);
+        g_clear_pointer(&dc->last_rich_mime, g_free);
+        g_clear_pointer(&dc->last_rich_bytes, g_bytes_unref);
         dc->owned_kind = DC_KIND_NONE;
-        g_clear_pointer(&dc->owned_mime, g_free);
-        g_clear_pointer(&dc->owned_bytes, g_bytes_unref);
+        if (dc->owned_formats) g_ptr_array_set_size(dc->owned_formats, 0);
         if (dc->source) {
             ext_data_control_source_v1_destroy(dc->source);
             dc->source = NULL;
@@ -603,7 +879,9 @@ void fw_data_control_free(FwDataControl *dc) {
     g_hash_table_destroy(dc->offers);
     g_free(dc->last_mime);
     g_clear_pointer(&dc->last_bytes, g_bytes_unref);
-    g_free(dc->owned_mime);
-    g_clear_pointer(&dc->owned_bytes, g_bytes_unref);
+    g_free(dc->last_rich_mime);
+    g_clear_pointer(&dc->last_rich_bytes, g_bytes_unref);
+    if (dc->owned_formats) g_ptr_array_unref(dc->owned_formats);
+    g_free(dc->self_mime);
     g_free(dc);
 }
