@@ -111,6 +111,7 @@ if(FLUTTER_WAYLAND_BUILD_HOST)
         xkbcommon
         json-c
         vulkan
+        libpng
     )
 
     set(FW_HOST_PROTO_SRCS "")
@@ -127,6 +128,9 @@ if(FLUTTER_WAYLAND_BUILD_HOST)
         "cursor-shape-v1|${WAYLAND_PROTOCOLS_DIR}/staging/cursor-shape/cursor-shape-v1.xml"
         "ext-background-effect-v1|${WAYLAND_PROTOCOLS_DIR}/staging/ext-background-effect/ext-background-effect-v1.xml"
         "ext-data-control-v1|${WAYLAND_PROTOCOLS_DIR}/staging/ext-data-control/ext-data-control-v1.xml"
+        "ext-image-capture-source-v1|${WAYLAND_PROTOCOLS_DIR}/staging/ext-image-capture-source/ext-image-capture-source-v1.xml"
+        "ext-image-copy-capture-v1|${WAYLAND_PROTOCOLS_DIR}/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml"
+        "ext-foreign-toplevel-list-v1|${WAYLAND_PROTOCOLS_DIR}/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml"
     )
         string(REPLACE "|" ";" PARTS "${SPEC}")
         list(GET PARTS 0 PNAME)
@@ -145,6 +149,7 @@ if(FLUTTER_WAYLAND_BUILD_HOST)
         src/text.c
         src/clipboard.c
         src/data_control.c
+        src/screencopy.c
         src/cursor.c
         src/vkb.c
         src/egl.c

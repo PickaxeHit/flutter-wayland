@@ -41,6 +41,7 @@ typedef struct {
     const char *output_name;          /* Optional wl_output name for FW_LAYER primary view. */
     bool enable_virtual_keyboard;     /* Opt-in: bind zwp_virtual_keyboard_v1 protocol. */
     bool enable_data_control;         /* Opt-in: bind ext_data_control_v1 clipboard monitor. */
+    bool enable_screencopy;           /* Opt-in: bind ext_image_copy_capture_v1 + foreign toplevels. */
 } FwHostConfig;
 
 typedef struct {

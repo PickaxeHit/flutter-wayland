@@ -7,6 +7,7 @@
 #include "platform.h"
 #include "vkb.h"
 #include "data_control.h"
+#include "screencopy.h"
 #include "egl.h"
 #include "vulkan.h"
 #include "xdg-shell.h"
@@ -135,6 +136,7 @@ struct FwHost {
     FwPlatform *desktop;
     FwVkb *vkb;
     FwDataControl *data_control;
+    FwScreencopy *screencopy;
     FwFrameClock clock;
     clockid_t presentation_clock;
     FwEgl *egl;

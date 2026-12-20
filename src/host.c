@@ -556,7 +556,8 @@ static void global(void *d, struct wl_registry *r, uint32_t n, const char *s, ui
     } else if (!fw_platform_bind_global(h->desktop,r,n,s,v) &&
                !fw_cursor_bind_global(h->cursor,r,n,s,v) &&
                !(h->vkb && fw_vkb_bind_global(h->vkb,r,n,s,v)) &&
-               !(h->data_control && fw_data_control_bind_global(h->data_control,r,n,s,v)))
+               !(h->data_control && fw_data_control_bind_global(h->data_control,r,n,s,v)) &&
+               !(h->screencopy && fw_screencopy_bind_global(h->screencopy,r,n,s,v)))
         fw_input_bind_global(h->input,r,n,s,v);
 }
 static void global_remove(void *d, struct wl_registry *r, uint32_t n) {
@@ -1502,6 +1503,7 @@ static void platform_message(const FlutterPlatformMessage *m,void *d) {
     if (!strcmp(m->channel, "flutter_wayland/window") && fw_window_message(h, m)) return;
     if (!strcmp(m->channel, "flutter_wayland/virtual_keyboard") && h->vkb && fw_vkb_message(h->vkb, m)) return;
     if (!strcmp(m->channel, "flutter_wayland/clipboard") && h->data_control && fw_data_control_message(h->data_control, m)) return;
+    if (!strcmp(m->channel, "flutter_wayland/screencopy") && h->screencopy && fw_screencopy_message(h->screencopy, m)) return;
     if (fw_platform_message(h->desktop,m)) return;
     if (m->response_handle)
         FlutterEngineSendPlatformMessageResponse(h->engine,m->response_handle,NULL,0);
@@ -1539,6 +1541,7 @@ static bool init_engine(FwHost *h) {
     if (FlutterEngineRunInitialized(h->engine)!=kSuccess) return false;
     fw_platform_start(h->desktop,h->engine);
     if (h->data_control) fw_data_control_start(h->data_control,h->engine);
+    if (h->screencopy) fw_screencopy_start(h->screencopy,h->engine);
     fw_input_set_target(h->input, h->primary->surface, h->engine, h->primary->scale, 0);
     metrics(h->primary);
     for (const char *const *title = h->config.window_titles; title && *title; ++title) {
@@ -1599,6 +1602,7 @@ static int event_loop(FwHost *h, GMainContext *context, GArray *poll_fds) {
 
 static void destroy(FwHost *h) {
     g_mutex_lock(&h->jobs_lock); h->stopping=true; g_mutex_unlock(&h->jobs_lock);
+    if (h->screencopy) fw_screencopy_shutdown(h->screencopy);
     if (h->data_control) fw_data_control_shutdown(h->data_control);
     fw_platform_shutdown(h->desktop);
     for (guint i = 0; i < h->views->len; ++i) respond_open(g_ptr_array_index(h->views, i), false);
@@ -1611,6 +1615,7 @@ static void destroy(FwHost *h) {
     g_ptr_array_free(h->views, TRUE);
     fw_egl_destroy(h->egl);
     fw_vk_destroy(h->vk);
+    if (h->screencopy) fw_screencopy_free(h->screencopy);
     if (h->data_control) fw_data_control_free(h->data_control);
     if (h->vkb) fw_vkb_free(h->vkb);
     fw_platform_free(h->desktop);
@@ -1662,6 +1667,9 @@ int fw_host_run(const FwHostConfig *c) {
     }
     if (c->enable_data_control) {
         h.data_control=fw_data_control_new(&h,fw_platform_context(h.desktop));
+    }
+    if (c->enable_screencopy) {
+        h.screencopy=fw_screencopy_new(&h);
     }
     fw_input_set_seat_handlers(h.input,seat_handler,serial_handler,&h);
     fw_input_set_pointer_handler(h.input, cursor_target, &h);
