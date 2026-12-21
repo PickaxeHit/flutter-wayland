@@ -1519,13 +1519,14 @@ static bool init_engine(FwHost *h) {
         .runs_task_on_current_thread_callback=here,.post_task_callback=post,.identifier=1};
     FlutterCustomTaskRunners runners={.struct_size=sizeof(runners),.platform_task_runner=&task};
     const char *flags[]={"flutter-wayland","--disable-vm-service",
+        "--resource-cache-max-bytes-threshold=67108864",
         h->config.enable_impeller && (!h->vk || impeller_vk) ? "--enable-impeller" : "--disable-impeller"};
     const char *xdg_cache = g_get_user_cache_dir();
     const char *cache_app = (h->config.app_id && h->config.app_id[0]) ? h->config.app_id : "flutter-wayland";
     g_autofree char *cache_path = xdg_cache ? g_build_filename(xdg_cache, cache_app, NULL) : NULL;
     if (cache_path) g_mkdir_with_parents(cache_path, 0700);
     FlutterProjectArgs args={.struct_size=sizeof(args),.assets_path=h->config.assets,
-        .icu_data_path=h->config.icu_data,.command_line_argc=3,.command_line_argv=flags,
+        .icu_data_path=h->config.icu_data,.command_line_argc=4,.command_line_argv=flags,
         .custom_task_runners=&runners,.platform_message_callback=platform_message,.compositor=&compositor,
         .vsync_callback=vsync,.shutdown_dart_vm_when_done=true,
         .persistent_cache_path=cache_path,

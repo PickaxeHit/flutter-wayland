@@ -501,6 +501,15 @@ void fw_vk_window_destroy(FwVkWindow *window) {
     }
     clear_swapchain(window);
     drain_surface_swapchains(window->vk, window->surface);
+    drain_retired(window->vk, false);
+    if (window->vk->store_pool) {
+        g_mutex_lock(&window->vk->retired_lock);
+        for (guint i = 0; i < window->vk->store_pool->len; i++) {
+            free_store(g_ptr_array_index(window->vk->store_pool, i));
+        }
+        g_ptr_array_set_size(window->vk->store_pool, 0);
+        g_mutex_unlock(&window->vk->retired_lock);
+    }
     if (window->acquired) vkDestroySemaphore(window->vk->device, window->acquired, NULL);
     if (window->acquire_fence) vkDestroyFence(window->vk->device, window->acquire_fence, NULL);
     if (window->surface) vkDestroySurfaceKHR(window->vk->instance, window->surface, NULL);
