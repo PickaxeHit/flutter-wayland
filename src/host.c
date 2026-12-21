@@ -1368,6 +1368,8 @@ static bool register_view(FwView *v) {
     if (h->vk) {
         v->vk = fw_vk_window_create(h->vk, v->surface);
         fw_vk_window_set_oversize(v->vk, v->toplevel != NULL && v->viewport != NULL);
+        fw_vk_window_set_static(v->vk, v->layer_surface != NULL &&
+            v->layer_kind == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND);
     }
     else v->egl = fw_egl_window_create(h->egl, v->surface, v->pixel_w, v->pixel_h);
     if (!v->egl && !v->vk) return false;
@@ -1519,7 +1521,7 @@ static bool init_engine(FwHost *h) {
         .runs_task_on_current_thread_callback=here,.post_task_callback=post,.identifier=1};
     FlutterCustomTaskRunners runners={.struct_size=sizeof(runners),.platform_task_runner=&task};
     const char *flags[]={"flutter-wayland","--disable-vm-service",
-        "--resource-cache-max-bytes-threshold=67108864",
+        "--resource-cache-max-bytes-threshold=50331648",
         h->config.enable_impeller && (!h->vk || impeller_vk) ? "--enable-impeller" : "--disable-impeller"};
     const char *xdg_cache = g_get_user_cache_dir();
     const char *cache_app = (h->config.app_id && h->config.app_id[0]) ? h->config.app_id : "flutter-wayland";

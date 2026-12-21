@@ -84,6 +84,7 @@ struct FwVkWindow {
     bool outdated;
     bool direct_capable;
     bool allow_oversize;
+    bool is_static;
 };
 
 /* The engine and the host share an externally synchronized Vulkan queue. */
@@ -471,6 +472,10 @@ void fw_vk_window_set_oversize(FwVkWindow *window, bool enabled) {
     if (window) window->allow_oversize = enabled;
 }
 
+void fw_vk_window_set_static(FwVkWindow *window, bool is_static) {
+    if (window) window->is_static = is_static;
+}
+
 static bool swapchain_fits(const FwVkWindow *window, int width, int height) {
     if (!window->swapchain || window->outdated || width <= 0 || height <= 0) return false;
     if (!window->allow_oversize) {
@@ -770,7 +775,7 @@ static bool surface_format(FwVkWindow *window, VkSurfaceFormatKHR *selected) {
 }
 
 static VkPresentModeKHR present_mode(FwVkWindow *window) {
-    if (window->vk->interval) return VK_PRESENT_MODE_FIFO_KHR;
+    if (window->vk->interval || window->is_static) return VK_PRESENT_MODE_FIFO_KHR;
     uint32_t count = 0;
     VkPhysicalDevice device = window->vk->physical;
     if (vkGetPhysicalDeviceSurfacePresentModesKHR(device, window->surface, &count, NULL) != VK_SUCCESS)
@@ -820,7 +825,8 @@ static VkResult create_swapchain(FwVkWindow *window, int width, int height) {
         CLAMP(target_w, caps.minImageExtent.width, caps.maxImageExtent.width),
         CLAMP(target_h, caps.minImageExtent.height, caps.maxImageExtent.height)};
     if (!extent.width || !extent.height) return VK_NOT_READY;
-    uint32_t count = MAX(caps.minImageCount, 3u);
+    uint32_t target_images = window->is_static ? 2u : 3u;
+    uint32_t count = MAX(caps.minImageCount, target_images);
     if (caps.maxImageCount) count = MIN(count, caps.maxImageCount);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     bool direct_capable = false;

@@ -10,6 +10,7 @@ FwVulkan *fw_vk_create(struct wl_display *display, struct wl_surface *surface,
 void fw_vk_destroy(FwVulkan *vk);
 FwVkWindow *fw_vk_window_create(FwVulkan *vk, struct wl_surface *surface);
 void fw_vk_window_set_oversize(FwVkWindow *window, bool enabled);
+void fw_vk_window_set_static(FwVkWindow *window, bool is_static);
 void fw_vk_window_destroy(FwVkWindow *window);
 FlutterRendererConfig fw_vk_renderer(FwVulkan *vk, FlutterVulkanImageCallback acquire,
                                      FlutterVulkanPresentCallback present);
