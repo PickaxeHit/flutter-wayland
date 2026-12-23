@@ -89,6 +89,7 @@ struct FwDataControl {
 
     bool explicit_clear;
     bool shutting_down;
+    GSource *persist_timer;
 };
 
 static const char *const file_mimes[] = {
@@ -139,6 +140,13 @@ static void formats_add(GPtrArray *arr, const char *mime, GBytes *bytes) {
 
 static void flush_display(FwDataControl *dc) {
     if (dc && dc->display) wl_display_flush(dc->display);
+}
+
+static void cancel_persist_timer(FwDataControl *dc) {
+    if (!dc || !dc->persist_timer) return;
+    g_source_destroy(dc->persist_timer);
+    g_source_unref(dc->persist_timer);
+    dc->persist_timer = NULL;
 }
 
 static struct json_object *build_payload(DcKind kind, const char *mime, GBytes *bytes,
@@ -503,6 +511,7 @@ static bool set_selection_formats(FwDataControl *dc, DcKind kind,
                                   const char *primary_mime, GBytes *primary_bytes,
                                   const char *rich_mime, GBytes *rich_bytes,
                                   GPtrArray *offer_formats) {
+    cancel_persist_timer(dc);
     if (!dc->manager || !dc->device || !primary_bytes || !primary_mime ||
         kind == DC_KIND_NONE || !offer_formats || offer_formats->len == 0) {
         if (offer_formats) g_ptr_array_unref(offer_formats);
@@ -590,10 +599,25 @@ static void on_data_offer(void *data, struct ext_data_control_device_v1 *device,
     g_hash_table_insert(dc->offers, proxy, offer);
 }
 
+static gboolean persist_timer_cb(gpointer data) {
+    FwDataControl *dc = data;
+    if (dc->persist_timer) {
+        g_source_unref(dc->persist_timer);
+        dc->persist_timer = NULL;
+    }
+    if (!dc->shutting_down && !dc->selection && !dc->explicit_clear &&
+        dc->last_bytes && !dc->source && dc->last_mime) {
+        set_selection_simple(dc, dc->last_kind, dc->last_mime, dc->last_bytes,
+                             dc->last_rich_mime, dc->last_rich_bytes);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void on_selection(void *data, struct ext_data_control_device_v1 *device,
                          struct ext_data_control_offer_v1 *proxy) {
     (void)device;
     FwDataControl *dc = data;
+    cancel_persist_timer(dc);
     if (dc->active_receive) {
         g_ptr_array_remove_fast(dc->transfers, dc->active_receive);
         dc->active_receive = NULL;
@@ -604,9 +628,14 @@ static void on_selection(void *data, struct ext_data_control_device_v1 *device,
     dc->selection = proxy ? g_hash_table_lookup(dc->offers, proxy) : NULL;
 
     if (!proxy) {
-        if (!dc->explicit_clear && dc->last_bytes && !dc->source && dc->last_mime) {
-            set_selection_simple(dc, dc->last_kind, dc->last_mime, dc->last_bytes,
-                                 dc->last_rich_mime, dc->last_rich_bytes);
+        /* Debounce clipboard persistence: Chromium/Electron/Firefox briefly emit
+         * selection(NULL) before setting a new selection on Ctrl+C. Re-persisting
+         * synchronously would race with and overwrite the new selection. */
+        if (!dc->shutting_down && !dc->explicit_clear &&
+            dc->last_bytes && !dc->source && dc->last_mime && dc->context) {
+            dc->persist_timer = g_timeout_source_new(150);
+            g_source_set_callback(dc->persist_timer, persist_timer_cb, dc, NULL);
+            g_source_attach(dc->persist_timer, dc->context);
         }
         return;
     }
@@ -660,6 +689,7 @@ static void on_selection(void *data, struct ext_data_control_device_v1 *device,
 
 static void on_finished(void *data, struct ext_data_control_device_v1 *device) {
     FwDataControl *dc = data;
+    cancel_persist_timer(dc);
     if (dc->device == device) {
         ext_data_control_device_v1_destroy(dc->device);
         dc->device = NULL;
@@ -836,6 +866,7 @@ bool fw_data_control_message(FwDataControl *dc, const FlutterPlatformMessage *me
             }
         }
     } else if (!g_strcmp0(method, "clear")) {
+        cancel_persist_timer(dc);
         dc->explicit_clear = true;
         dc->last_kind = DC_KIND_NONE;
         g_clear_pointer(&dc->last_mime, g_free);
@@ -864,6 +895,7 @@ bool fw_data_control_message(FwDataControl *dc, const FlutterPlatformMessage *me
 void fw_data_control_shutdown(FwDataControl *dc) {
     if (!dc) return;
     dc->shutting_down = true;
+    cancel_persist_timer(dc);
     dc->engine = NULL;
     dc->active_receive = NULL;
     g_ptr_array_set_size(dc->transfers, 0);
