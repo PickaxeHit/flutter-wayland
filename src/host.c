@@ -73,6 +73,14 @@ bool fw_host_view_from_surface(FwHost *h, struct wl_surface *surface, FlutterVie
     return false;
 }
 
+struct wl_surface *fw_host_surface_for_view(FwHost *h, FlutterViewId id) {
+    for (guint i = 0; i < h->views->len; i++) {
+        FwView *v = g_ptr_array_index(h->views, i);
+        if (v->id == id && !v->closing) return v->surface;
+    }
+    return NULL;
+}
+
 static void seat_handler(void *data, struct wl_seat *seat, uint32_t capabilities) {
     FwHost *h = data;
     h->seat = seat;

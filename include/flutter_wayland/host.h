@@ -69,6 +69,7 @@ FlutterEngine fw_host_engine(FwHost *host);
 struct wl_surface *fw_host_surface(FwHost *host);
 struct wl_surface *fw_host_view_surface(FwHost *host, FlutterViewId view);
 bool fw_host_view_from_surface(FwHost *host, struct wl_surface *surface, FlutterViewId *view);
+struct wl_surface *fw_host_surface_for_view(FwHost *host, FlutterViewId view);
 struct wl_compositor *fw_host_compositor(FwHost *host);
 /* Accepts a new xdg-toplevel or layer-shell window with its own view ID. The surface
  * becomes available through fw_host_view_surface after configuration and registration. */

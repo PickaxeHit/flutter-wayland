@@ -485,7 +485,8 @@ bool fw_platform_bind_global(FwPlatform *platform, struct wl_registry *registry,
     }
     if (!strcmp(interface, wl_data_device_manager_interface.name)) {
         if (!platform->data_manager) {
-            platform->data_manager = wl_registry_bind(registry, name, &wl_data_device_manager_interface, 1);
+            uint32_t bind_ver = version < 3 ? version : 3;
+            platform->data_manager = wl_registry_bind(registry, name, &wl_data_device_manager_interface, bind_ver);
             fw_clipboard_attach(platform->clipboard, platform->data_manager, platform->seat);
         }
         return true;
@@ -570,6 +571,7 @@ void fw_platform_request_exit(FwPlatform *platform) { request_exit(platform, NUL
 bool fw_platform_message(FwPlatform *platform, const FlutterPlatformMessage *message) {
     if (!strcmp(message->channel, "flutter/textinput")) return fw_text_message(platform->text, message);
     if (!strcmp(message->channel, "flutter/keyboard")) return keyboard_state(platform, message);
+    if (!strcmp(message->channel, "flutter_wayland/dnd")) return fw_clipboard_dnd_message(platform->clipboard, message);
     if (strcmp(message->channel, "flutter/platform")) return false;
     FlutterEngine engine = fw_host_engine(platform->host);
     struct json_object *call = fw_json_decode(message->message, message->message_size);

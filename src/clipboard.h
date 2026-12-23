@@ -10,4 +10,5 @@ void fw_clipboard_serial(FwClipboard *clipboard, uint32_t serial);
 bool fw_clipboard_method(FwClipboard *clipboard, FlutterEngine engine, const char *method,
                          struct json_object *args,
                          const FlutterPlatformMessageResponseHandle *handle);
+bool fw_clipboard_dnd_message(FwClipboard *clipboard, const FlutterPlatformMessage *message);
 void fw_clipboard_shutdown(FwClipboard *clipboard);
