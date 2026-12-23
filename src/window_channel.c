@@ -326,6 +326,15 @@ bool fw_window_message(FwHost *h, const FlutterPlatformMessage *message) {
             FlutterViewId id = view_id ? json_object_get_int64(view_id) : 0;
             fw_respond(h->engine, response, json_object_new_boolean(fw_host_toggle_maximized(h, id)));
         }
+    } else if (!g_strcmp0(method, "getWindowState")) {
+        struct json_object *view_id = json_object_is_type(args, json_type_object) ? fw_json_get(args, "viewId") : NULL;
+        if ((args && !json_object_is_type(args, json_type_object) && !json_object_is_type(args, json_type_null)) ||
+            (view_id && !json_object_is_type(view_id, json_type_int))) {
+            fw_bad_arguments(h->engine, response);
+        } else {
+            FlutterViewId id = view_id ? json_object_get_int64(view_id) : 0;
+            fw_respond(h->engine, response, fw_host_window_state_json(h, id));
+        }
     } else if (!g_strcmp0(method, "minimize")) {
         struct json_object *view_id = json_object_is_type(args, json_type_object) ? fw_json_get(args, "viewId") : NULL;
         if ((args && !json_object_is_type(args, json_type_object) && !json_object_is_type(args, json_type_null)) ||

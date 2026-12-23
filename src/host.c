@@ -374,9 +374,40 @@ static void wm_ping(void *d, struct xdg_wm_base *wm, uint32_t serial) {
     (void)d; xdg_wm_base_pong(wm, serial);
 }
 static const struct xdg_wm_base_listener wm_listener = {.ping=wm_ping};
+static struct json_object *build_window_state_json(FwView *v) {
+    struct json_object *obj = json_object_new_object();
+    json_object_object_add(obj, "viewId", json_object_new_int64(v->id));
+    json_object_object_add(obj, "maximized", json_object_new_boolean(v->maximized));
+    json_object_object_add(obj, "fullscreen", json_object_new_boolean(v->fullscreen));
+    json_object_object_add(obj, "activated", json_object_new_boolean(v->activated));
+    json_object_object_add(obj, "hasWmCapabilities", json_object_new_boolean(v->has_wm_capabilities));
+    json_object_object_add(obj, "canWindowMenu", json_object_new_boolean(v->can_window_menu));
+    json_object_object_add(obj, "canMaximize", json_object_new_boolean(v->can_maximize));
+    json_object_object_add(obj, "canFullscreen", json_object_new_boolean(v->can_fullscreen));
+    json_object_object_add(obj, "canMinimize", json_object_new_boolean(v->can_minimize));
+    json_object_object_add(obj, "serverSideDecorations", json_object_new_boolean(v->server_side_decorations));
+    return obj;
+}
+static void emit_window_state(FwView *v) {
+    if (v->host && v->host->engine && !v->host->stopping) {
+        fw_send_call(v->host->engine, "flutter_wayland/window", "windowStateChanged",
+                     build_window_state_json(v));
+    }
+}
+struct json_object *fw_host_window_state_json(FwHost *h, FlutterViewId id) {
+    FwView *v = fw_host_find_view(h, id);
+    if (!v) return NULL;
+    return build_window_state_json(v);
+}
 static void decoration_configure(void *d, struct zxdg_toplevel_decoration_v1 *obj, uint32_t mode) {
-    (void)d; (void)obj;
-    fprintf(stderr,"XDG decoration: %s (compositor selected)\n", mode==ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE?"server-side":"client-side (no native frame drawn)");
+    (void)obj;
+    FwView *v = d;
+    bool ssd = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    fprintf(stderr,"XDG decoration: %s (compositor selected)\n", ssd?"server-side":"client-side (no native frame drawn)");
+    if (v && v->server_side_decorations != ssd) {
+        v->server_side_decorations = ssd;
+        emit_window_state(v);
+    }
 }
 static const struct zxdg_toplevel_decoration_v1_listener decoration_listener = {.configure=decoration_configure};
 static void top_configure(void *d, struct xdg_toplevel *top, int32_t w, int32_t ht,
@@ -396,14 +427,7 @@ static void top_configure(void *d, struct xdg_toplevel *top, int32_t w, int32_t 
         v->maximized = maximized;
         v->fullscreen = fullscreen;
         v->activated = activated;
-        if (v->host && v->host->engine && !v->host->stopping) {
-            struct json_object *obj = json_object_new_object();
-            json_object_object_add(obj, "viewId", json_object_new_int64(v->id));
-            json_object_object_add(obj, "maximized", json_object_new_boolean(maximized));
-            json_object_object_add(obj, "fullscreen", json_object_new_boolean(fullscreen));
-            json_object_object_add(obj, "activated", json_object_new_boolean(activated));
-            fw_send_call(v->host->engine, "flutter_wayland/window", "windowStateChanged", obj);
-        }
+        emit_window_state(v);
     }
 }
 static void top_close(void *d, struct xdg_toplevel *top) {
@@ -412,8 +436,40 @@ static void top_close(void *d, struct xdg_toplevel *top) {
     if (v->id == 0) fw_platform_request_exit(v->host->desktop);
     else fw_host_close_window(v->host, v->id);
 }
+static void top_configure_bounds(void *d, struct xdg_toplevel *top, int32_t w, int32_t ht) {
+    (void)d; (void)top; (void)w; (void)ht;
+}
+static void top_wm_capabilities(void *d, struct xdg_toplevel *top, struct wl_array *capabilities) {
+    (void)top;
+    FwView *v = d;
+    bool can_window_menu = false, can_maximize = false, can_fullscreen = false, can_minimize = false;
+    if (capabilities) {
+        uint32_t *cap;
+        wl_array_for_each(cap, capabilities) {
+            if (*cap == XDG_TOPLEVEL_WM_CAPABILITIES_WINDOW_MENU) can_window_menu = true;
+            else if (*cap == XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE) can_maximize = true;
+            else if (*cap == XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN) can_fullscreen = true;
+            else if (*cap == XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE) can_minimize = true;
+        }
+    }
+    if (!v->has_wm_capabilities ||
+        v->can_window_menu != can_window_menu ||
+        v->can_maximize != can_maximize ||
+        v->can_fullscreen != can_fullscreen ||
+        v->can_minimize != can_minimize) {
+        v->has_wm_capabilities = true;
+        v->can_window_menu = can_window_menu;
+        v->can_maximize = can_maximize;
+        v->can_fullscreen = can_fullscreen;
+        v->can_minimize = can_minimize;
+        emit_window_state(v);
+    }
+}
 static const struct xdg_toplevel_listener top_listener = {
-    .configure=top_configure, .close=top_close
+    .configure=top_configure,
+    .close=top_close,
+    .configure_bounds=top_configure_bounds,
+    .wm_capabilities=top_wm_capabilities,
 };
 /* Coalesce configures while a resize frame is in flight and release on present.
  * The first configure is synchronous so the initial surface has a valid size. */
@@ -539,7 +595,7 @@ static void global(void *d, struct wl_registry *r, uint32_t n, const char *s, ui
     if (!strcmp(s, wl_compositor_interface.name) && !h->compositor && v >= 3)
         h->compositor = wl_registry_bind(r,n,&wl_compositor_interface,MIN(v,4));
     else if (!strcmp(s, xdg_wm_base_interface.name) && !h->wm) {
-        h->wm_version = MIN(v, 3u);
+        h->wm_version = MIN(v, 5u);
         h->wm = wl_registry_bind(r,n,&xdg_wm_base_interface,h->wm_version);
         xdg_wm_base_add_listener(h->wm,&wm_listener,h);
     } else if (!strcmp(s,zxdg_decoration_manager_v1_interface.name) && !h->decoration_manager) {
@@ -759,6 +815,10 @@ static FwView *start_view(FwHost *h, FlutterViewId id, const FwWindowConfig *con
             xdg_popup_grab(v->popup, h->seat, h->last_serial);
         }
     } else {
+        v->can_window_menu = true;
+        v->can_maximize = true;
+        v->can_fullscreen = true;
+        v->can_minimize = true;
         v->xdg=xdg_wm_base_get_xdg_surface(h->wm,v->surface);
         xdg_surface_add_listener(v->xdg,&xdg_listener,v);
         v->toplevel=xdg_surface_get_toplevel(v->xdg);

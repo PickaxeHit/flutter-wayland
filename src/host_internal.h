@@ -68,6 +68,9 @@ typedef struct FwView {
     double scale;
     bool configured, active, adding, closing, removing, presented, last_frame_empty, pending_blur;
     bool maximized, fullscreen, activated;
+    bool has_wm_capabilities;
+    bool can_window_menu, can_maximize, can_fullscreen, can_minimize;
+    bool server_side_decorations;
     bool xdg_resize_pending;
     bool xdg_resize_acked;
     bool xdg_resize_in_flight;
@@ -157,6 +160,7 @@ struct FwHost {
 FwView *fw_host_find_view(FwHost *h, FlutterViewId id);
 struct wl_output *fw_host_find_output_by_name(FwHost *h, const char *name);
 FwView *fw_host_open_window_internal(FwHost *h, const FwWindowConfig *config);
+struct json_object *fw_host_window_state_json(FwHost *h, FlutterViewId id);
 
 /* Background blur (blur.c) */
 bool fw_host_apply_blur_regions_locked(FwHost *h, FwView *v,
